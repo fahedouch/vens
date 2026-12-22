@@ -164,7 +164,7 @@ func checkTrivyReport(data []byte) error {
 	format, err := reportformat.Detect(data)
 	switch {
 	case errors.Is(err, reportformat.ErrUnknown):
-		return errors.New("not a Trivy JSON report: it has neither Results nor SchemaVersion")
+		return fmt.Errorf("not a Trivy JSON report: %w", err)
 	case err != nil:
 		return fmt.Errorf("failed to unmarshal Trivy report: %w", err)
 	case format == reportformat.Grype:

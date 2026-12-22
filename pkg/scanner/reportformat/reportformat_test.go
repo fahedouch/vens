@@ -34,6 +34,7 @@ func TestDetect(t *testing.T) {
 		{name: "trivy with results", report: `{"SchemaVersion":2,"Results":[{"Target":"t"}]}`, want: Trivy},
 		{name: "trivy scan that found nothing", report: `{"SchemaVersion":2,"ArtifactName":"alpine:3.21","ArtifactType":"container_image"}`, want: Trivy},
 		{name: "results without schema version", report: `{"Results":[]}`, want: Trivy},
+		{name: "schema version alone", report: `{"SchemaVersion":2,"Findings":[{}]}`, wantUnknown: true},
 		{name: "unknown object", report: `{"foo":"bar"}`, wantUnknown: true},
 		{name: "null", report: `null`, wantUnknown: true},
 		{name: "not an object", report: `[]`, wantErr: true},

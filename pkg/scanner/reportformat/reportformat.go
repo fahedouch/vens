@@ -35,7 +35,9 @@ const (
 var ErrUnknown = errors.New("unknown report format: unable to detect scanner type")
 
 // Detect reads the report's top-level keys. Grype writes "matches". Trivy
-// writes "SchemaVersion", and "Results" unless the scan found nothing to list.
+// writes "Results" unless the scan found nothing to list; such a report still
+// counts as Trivy when it has both "SchemaVersion" and "ArtifactName", so that
+// another tool's JSON with a SchemaVersion of its own does not.
 func Detect(data []byte) (Format, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
@@ -44,9 +46,12 @@ func Detect(data []byte) (Format, error) {
 	if _, ok := top["matches"]; ok {
 		return Grype, nil
 	}
-	_, hasResults := top["Results"]
+	if _, ok := top["Results"]; ok {
+		return Trivy, nil
+	}
 	_, hasSchemaVersion := top["SchemaVersion"]
-	if hasResults || hasSchemaVersion {
+	_, hasArtifactName := top["ArtifactName"]
+	if hasSchemaVersion && hasArtifactName {
 		return Trivy, nil
 	}
 	return "", ErrUnknown
