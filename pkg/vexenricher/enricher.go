@@ -17,11 +17,14 @@ package vexenricher
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 
 	cdx "github.com/CycloneDX/cyclonedx-go"
 	trivytypes "github.com/aquasecurity/trivy/pkg/types"
+
+	"github.com/venslabs/vens/pkg/scanner/reportformat"
 )
 
 // VEXEnricher enriches Trivy reports with VEX ratings using simple Vulnerability ID matching
@@ -158,17 +161,14 @@ func (e *VEXEnricher) EnrichReport(ctx context.Context, reportData []byte) (*tri
 // so enrich would print a report with no vulnerability in it, as if the scan
 // had found nothing.
 func checkTrivyReport(data []byte) error {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(data, &top); err != nil {
+	format, err := reportformat.Detect(data)
+	switch {
+	case errors.Is(err, reportformat.ErrUnknown):
+		return errors.New("not a Trivy JSON report: it has neither Results nor SchemaVersion")
+	case err != nil:
 		return fmt.Errorf("failed to unmarshal Trivy report: %w", err)
-	}
-	if _, ok := top["matches"]; ok {
-		return fmt.Errorf("this is a Grype report: enrich reads Trivy JSON reports only")
-	}
-	_, hasResults := top["Results"]
-	_, hasSchemaVersion := top["SchemaVersion"]
-	if !hasResults && !hasSchemaVersion {
-		return fmt.Errorf("not a Trivy JSON report: it has neither Results nor SchemaVersion")
+	case format == reportformat.Grype:
+		return errors.New("this is a Grype report: enrich reads Trivy JSON reports only")
 	}
 	return nil
 }
