@@ -7,12 +7,12 @@
 
 # vens — Rate each CVE by the context you declare
 
-vens re-rates the CVEs Trivy or Grype finds against the system you describe, with [OWASP Risk Rating](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology). It writes the ratings to a [CycloneDX VEX](https://cyclonedx.org/capabilities/vex/) file that a CI gate can fail the build on, [Dependency-Track 5.1+](https://venslabs.github.io/vens/guides/dependency-track/) copies onto matching findings, and [DefectDojo](https://venslabs.github.io/vens/guides/defectdojo/) imports as findings with the vens severity.
+vens re-rates the CVEs Trivy or Grype finds against the system you describe, with [OWASP Risk Rating](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology). It writes the ratings to a [CycloneDX VEX](https://cyclonedx.org/capabilities/vex/) file that a CI gate can fail the build on, [Dependency-Track 5.1+](https://venslabs.github.io/vens/guides/dependency-track/) copies onto matching findings, and [DefectDojo](https://venslabs.github.io/vens/guides/defectdojo/) imports as findings with the vens severity. From the next release, `vens enrich` also renders it as [SARIF](https://venslabs.github.io/vens/reference/enrich/#sarif-output) for GitHub code scanning and GitLab.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vens-logic-dark.png">
-    <img src="docs/assets/vens-logic.png" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail" width="820">
+    <img src="docs/assets/vens-logic.png" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail and an optional SARIF view, rendered by vens enrich, for GitHub code scanning and GitLab" width="820">
   </picture>
 </p>
 
@@ -82,13 +82,13 @@ The example leaves out `data_subjects`, `detection` and `traceability`: vens war
 
 ## Command Reference
 
-Every flag of [`vens generate`](https://venslabs.github.io/vens/reference/generate/), [`vens init`](https://venslabs.github.io/vens/reference/init/) and [`vens enrich`](https://venslabs.github.io/vens/reference/enrich/), which copies the ratings into a Trivy report, is on its reference page.
+Every flag of [`vens generate`](https://venslabs.github.io/vens/reference/generate/), [`vens init`](https://venslabs.github.io/vens/reference/init/) and [`vens enrich`](https://venslabs.github.io/vens/reference/enrich/), which copies the ratings into a Trivy report or, from the next release, renders them as SARIF, is on its reference page.
 
 ## Learn More
 
 - [Quickstart](https://venslabs.github.io/vens/getting-started/quickstart/): your first VEX
 - [config.yaml reference](https://venslabs.github.io/vens/reference/config-schema/): every field
-- [GitHub Actions](https://venslabs.github.io/vens/guides/github-actions/): rate and gate in CI
+- [GitHub Actions](https://venslabs.github.io/vens/guides/github-actions/): rate and gate in CI, and [code scanning alerts](https://venslabs.github.io/vens/guides/github-actions/#github-code-scanning) from the next release
 - [GitLab CI](https://venslabs.github.io/vens/guides/gitlab-ci/): the same in a GitLab pipeline
 - [Dependency-Track](https://venslabs.github.io/vens/guides/dependency-track/): the ratings on your findings
 - [DefectDojo](https://venslabs.github.io/vens/guides/defectdojo/): findings with the vens severity

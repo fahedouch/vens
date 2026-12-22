@@ -56,8 +56,8 @@
     <div class="vens-wrap vens-wrap--center" data-reveal>
       <h2 class="vens-h2">How it works</h2>
       <figure class="vens-logic">
-        <img class="vens-logic__light" src="{{ 'assets/vens-logic.png' | url }}" width="2400" height="1631" loading="lazy" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail">
-        <img class="vens-logic__dark" src="{{ 'assets/vens-logic-dark.png' | url }}" width="2400" height="1631" loading="lazy" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail">
+        <img class="vens-logic__light" src="{{ 'assets/vens-logic.png' | url }}" width="2400" height="1631" loading="lazy" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail and an optional SARIF view, rendered by vens enrich, for GitHub code scanning and GitLab">
+        <img class="vens-logic__dark" src="{{ 'assets/vens-logic-dark.png' | url }}" width="2400" height="1631" loading="lazy" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail and an optional SARIF view, rendered by vens enrich, for GitHub code scanning and GitLab">
         <figcaption>The LLM answers closed questions; vens sets every OWASP factor and computes the rating in Go.</figcaption>
       </figure>
     </div>
@@ -70,7 +70,7 @@
       <div class="vens-cards">
         <div class="vens-card">
           <h3 class="vens-card__t">CycloneDX VEX</h3>
-          <p class="vens-card__d">One OWASP rating per CVE, for a CI gate, Dependency-Track or DefectDojo.</p>
+          <p class="vens-card__d">One OWASP rating per CVE, for a CI gate, Dependency-Track or DefectDojo, and as SARIF for code scanning from the next release.</p>
         </div>
         <div class="vens-card">
           <h3 class="vens-card__t">Trivy or Grype in</h3>

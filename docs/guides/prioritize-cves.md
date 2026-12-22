@@ -59,7 +59,7 @@ The other property, `vens:impact-basis`, says whether the severity and score are
 
 ## Step 5 — Feed the scores back to your tools
 
-Scanner `--vex` flags are not a route for these ratings: vens writes no `analysis.state`, such as `not_affected`, so there is nothing to suppress. `trivy image --vex` refuses a CycloneDX VEX outright (`CycloneDX VEX can be used with CycloneDX SBOM`); `trivy sbom --vex`, on the paired SBOM, reads it and changes nothing, and `--show-suppressed` lists nothing. Grype does not read CycloneDX VEX. Two routes work:
+Scanner `--vex` flags are not a route for these ratings: vens writes no `analysis.state`, such as `not_affected`, so there is nothing to suppress. `trivy image --vex` refuses a CycloneDX VEX outright (`CycloneDX VEX can be used with CycloneDX SBOM`); `trivy sbom --vex`, on the paired SBOM, reads it and changes nothing, and `--show-suppressed` lists nothing. Grype does not read CycloneDX VEX. What works:
 
 **Trivy JSON.** `vens enrich` copies each OWASP score, severity and vector onto the matching vulnerability, under `Custom`:
 
@@ -70,6 +70,8 @@ jq '.Results[]?.Vulnerabilities[]? | {VulnerabilityID, Severity, owasp_severity:
 ```
 
 `Severity` and the CVSS block stay as Trivy wrote them: read `Custom.owasp_severity` downstream (written from v0.6.0 on). See [`vens enrich`](../reference/enrich.md).
+
+**GitHub code scanning and GitLab.** From the next release, `vens enrich --output-format sarif` renders the same report as SARIF, one alert per CVE, package and location at the vens band. Like Dependency-Track, it cannot keep the two lists apart: a row whose impacts were taken at their worst shows at that band. See [SARIF output](../reference/enrich.md#sarif-output).
 
 **Dependency-Track 5.1+.** It shows the OWASP vector and score on each finding, but keeps the finding's own severity and ignores the `vens:*` properties, so it cannot keep the two lists apart. See [Send the scores to Dependency-Track](dependency-track.md).
 

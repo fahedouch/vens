@@ -52,3 +52,11 @@ For Grype, pass `reports/python-slim.grype.json` instead: vens detects the forma
   ]
 }
 ```
+
+## As SARIF
+
+Not in v0.7.0: with vens built from `main`, the committed VEX renders as SARIF for GitHub code scanning, with no key and no LLM call. Its bands come from the mock, so it only shows the format.
+
+```bash
+vens enrich --vex output_vex.cdx.json --output-format sarif --output vens.sarif reports/python-slim.trivy.json
+```

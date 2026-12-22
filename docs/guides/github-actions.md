@@ -1,6 +1,6 @@
 # GitHub Actions Integration
 
-Drop [vens-action](https://github.com/marketplace/actions/vens-action) into your pipeline after a Trivy or Grype scan to re-score every CVE in your project's context and produce a CycloneDX VEX file.
+Drop [vens-action](https://github.com/marketplace/actions/vens-action) into your pipeline after a Trivy or Grype scan to re-score every CVE in your project's context and produce a CycloneDX VEX file. One more step turns the ratings into [code scanning alerts](#github-code-scanning).
 
 ## Quickstart
 
@@ -36,7 +36,7 @@ For tighter supply-chain control, pin by commit SHA instead of the mutable tag: 
 
 ## About vens-action
 
-The action wraps the [vens CLI](../reference/generate.md). It expects a Trivy or Grype JSON report, your `config.yaml`, and an LLM provider API key. It outputs a VEX file and severity counts you can use to fail the build.
+The action wraps the [vens CLI](../reference/generate.md). It expects a Trivy or Grype JSON report, your `config.yaml`, and an LLM provider API key. It outputs a VEX file and severity counts you can use to fail the build. It writes no SARIF: see [GitHub code scanning](#github-code-scanning).
 
 Key difference from running `vens generate` directly: the action handles binary installation (from a release tag or pre-installed path), extracts `sbom-serial-number` for BOM-Link anchoring, and exposes counts as workflow outputs for downstream steps.
 
@@ -122,6 +122,35 @@ The same gate in plain `run:` steps, on an x86-64 Linux runner with Trivy instal
 The gate fails the build when at least one vulnerability has an OWASP severity of `high` or `critical`; edit both `IN(...)` filters to gate on other severities. It reads the severity, as `fail-on-severity` does for the level you set and every level above it: the severity comes from OWASP's matrix and is never `info`. Text in a CVE's title or description can lower its vens rating, so don't let this gate be the only thing that clears a finding the scanner rates higher: see [limitation 14](../concepts/limitations.md#14-instructions-in-a-cves-text-can-change-its-rating).
 
 On an air-gapped runner, install vens from a copy of the release archive, export `OLLAMA_MODEL` and `OLLAMA_HOST` for your Ollama server instead of the OpenAI variables, and add `--llm ollama` to `vens generate`: without the flag, vens picks OpenAI.
+
+## GitHub code scanning
+
+!!! note "Not in v0.7.0"
+    SARIF output comes with the next vens release. Until then, build vens from `main` (`go install github.com/venslabs/vens/cmd/vens@main`) and give vens-action that binary with `bin-path`.
+
+To see the vens bands as code scanning alerts, render the VEX as SARIF with [`vens enrich --output-format sarif`](../reference/enrich.md#sarif-output) and upload it in place of Trivy's vulnerability SARIF. Add these two steps after the VEX is written, in either setup above: vens-action puts `vens` on the `PATH` (set `output-vex: vex.json` so the file has a known name).
+
+```yaml
+permissions:
+  contents: read
+  security-events: write   # upload to code scanning
+
+steps:
+  # ... the scan and the VEX, as above
+
+  - name: Render the ratings as SARIF
+    if: ${{ !cancelled() }}
+    run: vens enrich --vex vex.json --output-format sarif --output vens.sarif report.json
+
+  - name: Upload to code scanning
+    if: ${{ !cancelled() }}
+    uses: github/codeql-action/upload-sarif@v4
+    with:
+      sarif_file: vens.sarif
+      category: vens
+```
+
+`if: ${{ !cancelled() }}` uploads the alerts even when the gate failed the job. `enrich` reads a Trivy report only, not a Grype one. One category per image when a repository scans several: two uploads with the same category in one run make it fail. A private repository needs GitHub Code Security. What the SARIF holds is in **[SARIF output](../reference/enrich.md#sarif-output)**.
 
 ## For details
 
