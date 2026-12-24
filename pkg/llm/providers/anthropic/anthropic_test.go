@@ -15,16 +15,21 @@
 package anthropic
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/anthropics/anthropic-sdk-go/option"
+
 	"github.com/venslabs/vens/pkg/llm"
+	"github.com/venslabs/vens/pkg/llm/providers/internal/schematest"
 )
 
 // recordedReq captures what the fake Anthropic endpoint received.
@@ -74,10 +79,12 @@ func newReq() llm.Request {
 		System:      "you are vens",
 		Human:       "score these cves",
 		Schema:      json.RawMessage(`{"type":"object","properties":{"cves":{"type":"array"}}}`),
-		Temperature: 0,
-		Seed:        42, // Anthropic has no seed param; must be ignored
+		Temperature: ptr(0), // explicit --llm-temperature 0
+		Seed:        42,     // Anthropic has no seed param; must be ignored
 	}
 }
+
+func ptr(f float64) *float64 { return &f }
 
 // The outgoing request carries the schema in output_config.format, a hardcoded
 // max_tokens, an explicit temperature=0, the system block, and no seed.
@@ -203,5 +210,200 @@ func TestGenerate_InvalidSchema_NoNetwork(t *testing.T) {
 	}
 	if rec.hits != 0 {
 		t.Errorf("handler should not be hit, got %d", rec.hits)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func capturingClient(got *string) option.RequestOption {
+	return option.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			*got = r.URL.String()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(successBody)),
+				Request:    r,
+			}, nil
+		}),
+	})
+}
+
+// Asserting what resolveBaseURL returns would keep passing with the bug back in
+// place, so assert the URL the SDK actually calls.
+func TestNewTargetsAnthropicWhenBaseURLIsEmpty(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	t.Setenv("ANTHROPIC_BASE_URL", "")
+
+	var got string
+	c, err := newClient("claude-sonnet-4-5", option.WithMaxRetries(0), capturingClient(&got))
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	if _, err := c.Generate(context.Background(), newReq()); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if want := defaultBaseURL + "v1/messages"; got != want {
+		t.Errorf("request URL = %q, want %q", got, want)
+	}
+}
+
+func TestNewKeepsAConfiguredBaseURL(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://localhost:8080/")
+
+	var got string
+	c, err := newClient("claude-sonnet-4-5", option.WithMaxRetries(0), capturingClient(&got))
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	if _, err := c.Generate(context.Background(), newReq()); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if want := "http://localhost:8080/v1/messages"; got != want {
+		t.Errorf("request URL = %q, want %q", got, want)
+	}
+}
+
+func TestGenerate_UnsupportedStructuredOutput(t *testing.T) {
+	const body = `{"type":"error","error":{"type":"invalid_request_error",` +
+		`"message":"output_config.format: Structured outputs are not supported for this model."}}`
+	c, _ := newTestClient(t, "claude-3-haiku-20240307", http.StatusBadRequest, body)
+
+	_, err := c.Generate(context.Background(), newReq())
+	if !errors.Is(err, llm.ErrUnsupportedStructuredOutput) {
+		t.Fatalf("err = %v, want llm.ErrUnsupportedStructuredOutput", err)
+	}
+	for _, want := range []string{`"claude-3-haiku-20240307"`, "choosing-a-model.md", "Structured outputs are not supported"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+func TestGenerate_OtherBadRequestIsNotStructuredOutput(t *testing.T) {
+	const body = `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: must be greater than 0"}}`
+	c, _ := newTestClient(t, "claude-sonnet-4-5", http.StatusBadRequest, body)
+
+	_, err := c.Generate(context.Background(), newReq())
+	if err == nil {
+		t.Fatal("Generate: want an error")
+	}
+	if errors.Is(err, llm.ErrUnsupportedStructuredOutput) {
+		t.Errorf("err = %v, want it classified as a plain provider error", err)
+	}
+}
+
+// Temperature is not sent unless the user explicitly passed --llm-temperature:
+// the flag defaults to 0.0, which is our choice, not the user's.
+func TestGenerate_TemperatureNotSentByDefault(t *testing.T) {
+	c, rec := newTestClient(t, "claude-sonnet-5", 200, successBody)
+
+	req := newReq()
+	req.Temperature = nil // --llm-temperature not passed
+	out, err := c.Generate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if out != `{"cves":[]}` {
+		t.Fatalf("out = %q", out)
+	}
+	if strings.Contains(rec.raw, "temperature") {
+		t.Errorf("temperature must be omitted when the flag was not passed, got: %s", rec.raw)
+	}
+}
+
+// A model known to refuse an explicit temperature fails before any call,
+// rather than silently dropping a parameter the user asked for.
+func TestGenerate_TemperatureRefusingModelFailsBeforeCall(t *testing.T) {
+	c, rec := newTestClient(t, "claude-sonnet-5", 200, successBody)
+
+	_, err := c.Generate(context.Background(), newReq())
+	if err == nil || !strings.Contains(err.Error(), "refuses an explicit temperature") {
+		t.Fatalf("err = %v, want explicit-temperature refusal", err)
+	}
+	if !strings.Contains(err.Error(), "--llm-temperature") {
+		t.Errorf("err should tell the user what to do, got: %v", err)
+	}
+	if rec.hits != 0 {
+		t.Errorf("hits = %d, want 0 (fail before any call)", rec.hits)
+	}
+}
+
+// An unknown model that refuses the explicit temperature fails with a clear
+// message instead of retrying without it.
+func TestGenerate_UnknownModelRefusingTemperatureFails(t *testing.T) {
+	const deprecatedBody = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\"," +
+		"\"message\":\"`temperature` is deprecated for this model.\"}}"
+
+	rec := &recordedReq{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec.hits++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, deprecatedBody)
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("ANTHROPIC_API_KEY", "test-key")
+	t.Setenv("ANTHROPIC_BASE_URL", srv.URL)
+
+	// claude-sonnet-4-6 is not on the refuse list: the refusal surfaces here.
+	c, err := New("claude-sonnet-4-6")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	_, err = c.Generate(context.Background(), newReq())
+	if err == nil || !strings.Contains(err.Error(), "refused the explicit --llm-temperature") {
+		t.Fatalf("err = %v, want clear refusal error", err)
+	}
+	if rec.hits != 1 {
+		t.Errorf("hits = %d, want 1 (no retry)", rec.hits)
+	}
+}
+
+// The schema goes out as vens wrote it, its properties in the frame's order
+// rather than sorted, and output_config.format keeps its type.
+func TestGenerate_SchemaKeepsPropertyOrder(t *testing.T) {
+	for _, f := range schematest.Frames {
+		t.Run(f.Name, func(t *testing.T) {
+			frame := f.Read(t)
+			c, rec := newTestClient(t, "claude-sonnet-4-5", 200, successBody)
+
+			if _, err := c.Generate(context.Background(), llm.Request{System: "s", Human: "h", Schema: frame}); err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			var body struct {
+				OutputConfig struct {
+					Format struct {
+						Type   string          `json:"type"`
+						Schema json.RawMessage `json:"schema"`
+					} `json:"format"`
+				} `json:"output_config"`
+			}
+			if err := json.Unmarshal([]byte(rec.raw), &body); err != nil {
+				t.Fatalf("request body: %v (%s)", err, rec.raw)
+			}
+			// The raw schema replaces the SDK's sorted one in place; a second
+			// "schema" key would let the API read the sorted copy.
+			if n := strings.Count(rec.raw, `"schema":`); n != 1 {
+				t.Errorf("request carries %d \"schema\" keys, want 1: %s", n, rec.raw)
+			}
+			format := body.OutputConfig.Format
+			if format.Type != "json_schema" {
+				t.Errorf("format.type = %q", format.Type)
+			}
+			if got := schematest.PropertyNames(t, format.Schema, f.Object...); !slices.Equal(got, f.Order) {
+				t.Errorf("properties sent in order %v, want %v", got, f.Order)
+			}
+			if !bytes.Equal(format.Schema, frame) {
+				t.Errorf("schema sent:\n%s\nwant the frame:\n%s", format.Schema, frame)
+			}
+		})
 	}
 }

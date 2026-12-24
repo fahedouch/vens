@@ -15,6 +15,7 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,10 +23,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/openai/openai-go/v3/option"
+
 	"github.com/venslabs/vens/pkg/llm"
+	"github.com/venslabs/vens/pkg/llm/providers/internal/schematest"
 )
 
 func TestIsReasoningModel(t *testing.T) {
@@ -82,6 +87,8 @@ func fakeServer(t *testing.T, status int, respBody string) (url string, captured
 	return srv.URL, &body
 }
 
+func fptr(f float64) *float64 { return &f }
+
 func newTestClient(t *testing.T, model, baseURL string) *Client {
 	t.Helper()
 	t.Setenv("OPENAI_API_KEY", "test-key")
@@ -93,8 +100,9 @@ func newTestClient(t *testing.T, model, baseURL string) *Client {
 	return c
 }
 
-// A gpt-4o request carries the strict json_schema, the system/user split, and an
-// explicit temperature=0 (the deterministic default) plus a non-zero seed.
+// A gpt-4o request carries the strict json_schema, the system/user split, an
+// explicit temperature=0 plus a non-zero seed. The explicit flag value is
+// forwarded as-is.
 func TestGenerate_RequestShape(t *testing.T) {
 	url, captured := fakeServer(t, http.StatusOK, successBody)
 	c := newTestClient(t, "gpt-4o", url)
@@ -103,7 +111,7 @@ func TestGenerate_RequestShape(t *testing.T) {
 		System:      "you are a scorer",
 		Human:       "score this",
 		Schema:      json.RawMessage(testSchema),
-		Temperature: 0,
+		Temperature: fptr(0),
 		Seed:        42,
 	}); err != nil {
 		t.Fatalf("Generate: %v", err)
@@ -144,7 +152,7 @@ func TestGenerate_RequestShape(t *testing.T) {
 		t.Errorf("schema mismatch:\n got %v\nwant %v", js["schema"], wantSchema)
 	}
 
-	// temperature 0 is sent explicitly for non-reasoning models (determinism).
+	// an explicitly passed temperature is forwarded as-is (including 0).
 	if temp, ok := req["temperature"]; !ok || temp.(float64) != 0 {
 		t.Errorf("temperature = %v (present=%v), want 0", req["temperature"], ok)
 	}
@@ -161,7 +169,7 @@ func TestGenerate_OmitsTemperatureAndSeed(t *testing.T) {
 		c := newTestClient(t, "o3-mini", url)
 		if _, err := c.Generate(context.Background(), llm.Request{
 			Schema:      json.RawMessage(testSchema),
-			Temperature: 0.7,
+			Temperature: fptr(0.7),
 		}); err != nil {
 			t.Fatalf("Generate: %v", err)
 		}
@@ -180,6 +188,33 @@ func TestGenerate_OmitsTemperatureAndSeed(t *testing.T) {
 			t.Error("seed must be omitted when 0")
 		}
 	})
+
+	t.Run("temperature omitted when flag not passed", func(t *testing.T) {
+		url, captured := fakeServer(t, http.StatusOK, successBody)
+		c := newTestClient(t, "gpt-4o", url)
+		if _, err := c.Generate(context.Background(), llm.Request{Schema: json.RawMessage(testSchema)}); err != nil {
+			t.Fatalf("Generate: %v", err)
+		}
+		if _, ok := (*captured)["temperature"]; ok {
+			t.Error("temperature must be omitted when --llm-temperature wasn't passed")
+		}
+	})
+}
+
+// An explicitly passed temperature is forwarded as-is, including non-zero
+// values (0 is already covered by TestGenerate_RequestShape).
+func TestGenerate_ForwardsExplicitTemperature(t *testing.T) {
+	url, captured := fakeServer(t, http.StatusOK, successBody)
+	c := newTestClient(t, "gpt-4o", url)
+	if _, err := c.Generate(context.Background(), llm.Request{
+		Schema:      json.RawMessage(testSchema),
+		Temperature: fptr(0.7),
+	}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if temp, ok := (*captured)["temperature"]; !ok || temp.(float64) != 0.7 {
+		t.Errorf("temperature = %v (present=%v), want 0.7", (*captured)["temperature"], ok)
+	}
 }
 
 func TestGenerate_Branches(t *testing.T) {
@@ -237,6 +272,139 @@ func TestGenerate_Branches(t *testing.T) {
 			}
 			if got := errors.Is(err, llm.ErrTruncated); got != tc.wantTruncated {
 				t.Errorf("errors.Is(ErrTruncated) = %v, want %v", got, tc.wantTruncated)
+			}
+		})
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func capturingClient(got *string) option.RequestOption {
+	return option.WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			*got = r.URL.String()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(successBody)),
+				Request:    r,
+			}, nil
+		}),
+	})
+}
+
+// Asserting what resolveBaseURL returns would keep passing with the bug back in
+// place, so assert the URL the SDK actually calls.
+func TestNewTargetsOpenAIWhenBaseURLIsEmpty(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_BASE_URL", "")
+
+	var got string
+	c, err := newClient("gpt-4o", option.WithMaxRetries(0), capturingClient(&got))
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	if _, err := c.Generate(context.Background(), llm.Request{
+		System: "you are a scorer",
+		Human:  "score this",
+		Schema: json.RawMessage(testSchema),
+	}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if want := defaultBaseURL + "chat/completions"; got != want {
+		t.Errorf("request URL = %q, want %q", got, want)
+	}
+}
+
+func TestNewKeepsAConfiguredBaseURL(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("OPENAI_BASE_URL", "http://localhost:8080/v1/")
+
+	var got string
+	c, err := newClient("gpt-4o", option.WithMaxRetries(0), capturingClient(&got))
+	if err != nil {
+		t.Fatalf("newClient: %v", err)
+	}
+	if _, err := c.Generate(context.Background(), llm.Request{
+		Schema: json.RawMessage(testSchema),
+	}); err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+
+	if want := "http://localhost:8080/v1/chat/completions"; got != want {
+		t.Errorf("request URL = %q, want %q", got, want)
+	}
+}
+
+func TestGenerate_UnsupportedStructuredOutput(t *testing.T) {
+	const body = `{"error":{"message":"Invalid parameter: 'response_format' of type 'json_schema' is not supported with this model.",` +
+		`"type":"invalid_request_error","param":"response_format","code":null}}`
+	url, _ := fakeServer(t, http.StatusBadRequest, body)
+	c := newTestClient(t, "gpt-4-turbo", url)
+
+	_, err := c.Generate(context.Background(), llm.Request{Schema: json.RawMessage(testSchema)})
+	if !errors.Is(err, llm.ErrUnsupportedStructuredOutput) {
+		t.Fatalf("err = %v, want llm.ErrUnsupportedStructuredOutput", err)
+	}
+	for _, want := range []string{`"gpt-4-turbo"`, "choosing-a-model.md", "not supported with this model"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+func TestGenerate_OtherBadRequestIsNotStructuredOutput(t *testing.T) {
+	const body = `{"error":{"message":"Invalid value: 'nope'","type":"invalid_request_error","param":"model","code":null}}`
+	url, _ := fakeServer(t, http.StatusBadRequest, body)
+	c := newTestClient(t, "gpt-4o", url)
+
+	_, err := c.Generate(context.Background(), llm.Request{Schema: json.RawMessage(testSchema)})
+	if err == nil {
+		t.Fatal("Generate: want an error")
+	}
+	if errors.Is(err, llm.ErrUnsupportedStructuredOutput) {
+		t.Errorf("err = %v, want it classified as a plain provider error", err)
+	}
+}
+
+// The schema goes out as vens wrote it, its properties in the frame's order
+// rather than sorted: strict structured output has the model write them in
+// the order the schema lists them.
+func TestGenerate_SchemaKeepsPropertyOrder(t *testing.T) {
+	for _, f := range schematest.Frames {
+		t.Run(f.Name, func(t *testing.T) {
+			frame := f.Read(t)
+			var sent []byte
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				sent, _ = io.ReadAll(r.Body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, successBody)
+			}))
+			defer srv.Close()
+			c := newTestClient(t, "gpt-4o", srv.URL)
+
+			if _, err := c.Generate(context.Background(), llm.Request{System: "s", Human: "h", Schema: frame}); err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			var body struct {
+				ResponseFormat struct {
+					JSONSchema struct {
+						Schema json.RawMessage `json:"schema"`
+					} `json:"json_schema"`
+				} `json:"response_format"`
+			}
+			if err := json.Unmarshal(sent, &body); err != nil {
+				t.Fatalf("request body: %v (%s)", err, sent)
+			}
+			schema := body.ResponseFormat.JSONSchema.Schema
+			if got := schematest.PropertyNames(t, schema, f.Object...); !slices.Equal(got, f.Order) {
+				t.Errorf("properties sent in order %v, want %v", got, f.Order)
+			}
+			if !bytes.Equal(schema, frame) {
+				t.Errorf("schema sent:\n%s\nwant the frame:\n%s", schema, frame)
 			}
 		})
 	}

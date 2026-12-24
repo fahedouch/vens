@@ -1,155 +1,114 @@
 # CVSS vs OWASP contextual scoring
 
-**Who this is for:** anyone who wants to understand why Vens scores differ from their scanner.
-**By the end of this page:** you know what the OWASP score represents and why it moves.
+**Who this is for:** anyone who wants to know why a vens rating differs from the scanner's CVSS score.
 
 ---
 
 ## The one-sentence answer
 
-**CVSS describes the vulnerability. OWASP Risk Rating describes the risk to _your_ system.**
+**A CVSS base score describes the vulnerability. OWASP Risk Rating describes the risk to _your_ system.**
 
-A CVE has one CVSS score, forever. It has as many OWASP scores as there are systems running the vulnerable component.
+The base score is the same wherever the component runs. A CVE has as many OWASP ratings as there are systems running it. CVSS has environmental metrics for this, but they arrive empty: filling them takes a judgment per CVE and per asset. vens takes that context from a `config.yaml` you write once per service.
 
 ---
 
 ## A concrete example
 
-*The CVE id used below is illustrative, not a real published CVE.*
+*The CVE id and the levels below are illustrative, not a real published CVE or a recorded run.*
 
-Two services both contain `libfoo-1.2.3` with a hypothetical CVE `CVE-XXXX-YYYY`. The CVE is a denial-of-service in a CSV parsing function.
+Two services both contain `libfoo-1.2.3` with a hypothetical CVE `CVE-XXXX-YYYY`. The CVE is a denial-of-service in a CSV parsing function: its CVSS vectors give no confidentiality or integrity impact and a high availability impact.
 
-**CVSS says:** 8.8 HIGH. This is the generic severity of the flaw. Same number for everyone.
+**CVSS says:** 7.5 HIGH, for both services.
 
-**Vens says, for service A (internal dashboard, no CSV parsing in production):**
+**Vens says, for service A (internal dashboard, whose `notes` say it parses no CSV in production):**
 ```
-OWASP score: 8 / 81
-Severity: low
-Reason: The vulnerable CSV parser is not reachable in production.
-        Internal exposure limits threat actors. Business impact is low.
+Vector:   SL:9/M:1/O:0/S:4/ED:9/EE:1/A:9/ID:8/LC:2/LI:1/LAV:5/LAC:7/FD:1/RD:1/NC:2/PV:3
+Severity: medium   (likelihood 5.13 MEDIUM, technical impact 3.75 MEDIUM: no data_subjects declared)
+Score:    19.22
+Why:      The model answers that reaching the parser takes full access to the
+          host and that exploiting it is theoretical here. The CVSS vectors
+          give a high availability impact, Loss of availability 5 on a
+          secondary service (availability_requirement: medium), and floor
+          confidentiality, integrity and privacy.
 ```
 
 **Vens says, for service B (public checkout, parses uploaded CSVs, GDPR):**
 ```
-OWASP score: 56 / 81
-Severity: high
-Reason: CSV upload is a direct user input. Internet exposure means high
-        threat agent. DoS affects availability of a revenue-critical
-        service. Compliance impact under GDPR breach reporting.
+Vector:   SL:9/M:4/O:9/S:9/ED:9/EE:5/A:9/ID:8/LC:2/LI:1/LAV:7/LAC:7/FD:7/RD:5/NC:2/PV:3
+Severity: high     (likelihood 7.75 HIGH, impact 4.25 MEDIUM)
+Score:    32.94
+Why:      The model answers that the CSV upload is open to anonymous
+          Internet users, so no access is needed. The CVSS vectors give an
+          outage of the service's primary function, Loss of availability 7,
+          so the CVE's worst technical loss is high, at which its declared
+          business_criticality, high, states a significant effect on annual
+          profit and a loss of goodwill.
 ```
 
-Same CVE, same CVSS, two completely different risks. Vens quantifies that.
+Same CVE, same base score, two different risks. The model answered the questions; vens computed every level, the severity and the score.
 
 ---
 
-## The OWASP Risk Rating formula
+## How vens rates a CVE
 
-```
-Risk = Likelihood × Impact             (0 to 81)
-
-Likelihood = (Threat Agent + Vulnerability Factors) / 2
-Impact     = (Technical Impact + Business Impact)   / 2
-```
-
-Each of the four factors is a number from 0 to 9. Multiply the two averages together and you get a risk score from 0 to 81.
-
-Vens maps the raw OWASP score onto the CycloneDX `severity` field like this:
-
-| Score | Severity (`ratings[].severity`) |
-|---|---|
-| 0–4 | `info` |
-| 5–19 | `low` |
-| 20–39 | `medium` |
-| 40–59 | `high` |
-| 60–81 | `critical` |
-
-Full OWASP methodology: [owasp.org/www-community/OWASP_Risk_Rating_Methodology](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology).
+OWASP Risk Rating rates a vulnerability from 16 factors, each from 0 to 9. The model answers up to seven closed questions per CVE, never with a number; your `config.yaml`, the CVSS v3 vectors and fixed rules set the rest. vens then computes the severity, from OWASP's likelihood × impact matrix, and a score to sort CVEs within a severity. The factor table, the formulas and the matrix: **[How vens rates a CVE](../reference/scoring.md)**.
 
 ---
 
-## The four factors, plain English
+## What changed in v0.7.0
 
-### 1. Threat Agent — "who would attack this?"
-
-- `internet` exposure → many attackers, easy access → high
-- `internal` exposure → few attackers, need a foothold → low
-
-Fed by your `exposure` field.
-
-### 2. Vulnerability Factors — "how easy is it to exploit?"
-
-- Public exploit available, no auth needed → high
-- Requires specific config, authenticated access, WAF in front → low
-
-Fed by the CVE metadata **and** your `controls` (WAF, segmentation, etc.).
-
-### 3. Technical Impact — "what breaks if this is exploited?"
-
-- Confidentiality loss on PII → high
-- Availability loss on a dev sandbox → low
-
-Fed by your `data_sensitivity`, `availability_requirement`, `audit_requirement`.
-
-### 4. Business Impact — "what does it cost the business?"
-
-- Revenue-critical + compliance fines → high
-- Internal tooling outage → low
-
-Fed by your `business_criticality` and `compliance_requirements`.
+The changes to the rating now sit with the migration steps: **[What changed in v0.7.0](../reference/config-schema.md#what-changed-in-v070)**.
 
 ---
 
 ## Why scores go _down_ from CVSS
 
-The most common case. A CVE is CVSS 8.8 but:
+A CVE scored 7.5 can come out `low` or `medium` when:
 
-- The vulnerable code path is not used in your build (LLM infers from CVE description + your `notes`)
-- You have compensating controls (WAF, segmentation)
-- The affected data is public
-- The service has low business criticality
+- your `notes` say the exploit needs access an attacker lacks here, and the model answers Opportunity or Ease of exploit lower;
+- a control set to `true` stands in its way, and the model answers Ease of exploit lower;
+- the CVSS vectors give no confidentiality or integrity impact;
+- your `data_sensitivity` is `low` or `medium`, or your `data_subjects` caps Privacy violation;
+- your `business_criticality` declares a small worst case, or the CVE's worst technical loss is low.
 
-A generic 8.8 becomes, say, a contextual 10. **You should not patch it urgently.**
+vens checks none of what you declare and runs no reachability check. A rating is an input to your review: how well it matches real risk is not measured (see [Limitations](limitations.md)).
 
 ---
 
 ## Why scores go _up_ from CVSS
 
-Less common but critical. A CVE is CVSS 5.3 "medium" but:
+A CVE scored 5.3, "medium", can come out `high` or `critical` when:
 
-- It leaks the exact type of data your system handles (PII)
-- You are under GDPR / PCI-DSS — one breach triggers disclosure obligations
-- The service is publicly exposed with no WAF
-- The business impact of a disclosed breach exceeds normal scoring bounds
-
-A generic 5.3 becomes, say, a contextual 52. **This is the CVE you patch first, and it was buried in your scanner report.**
+- your `data_sensitivity` is `high` or `critical`;
+- you declared GDPR or PCI-DSS, and the model judges a breach a high profile violation;
+- your `business_criticality` declares a large worst case and the CVE's worst technical loss is high;
+- you declared `exposure: internet` (Size 9) and `listener: present`, which the model reads;
+- the model answers that many people's personal data could be disclosed, within your `data_subjects`.
 
 ---
 
-## When to trust the Vens score
+## Before you use a rating
 
-✅ You've described your context honestly and precisely in `config.yaml`
-✅ Your `controls` reflect reality (no wishful thinking)
-✅ You've added architectural detail in `notes` for non-obvious systems
-✅ You've reviewed the LLM reasoning for the top 10 scores via `--debug-dir`
+Describe the service as it runs (see **[Describe your system context](../guides/configuration.md)**), then read the model's answers for your top CVEs: the `--attest` claims, or `answers.json` under `--debug-dir`.
 
 ---
 
 ## When to be cautious
 
-⚠️ Generic or sparse `config.yaml` → scores will be generic
-⚠️ You lie about controls → optimistic scores that miss real risk
-⚠️ The LLM has no information about a very recent CVE (< 2 weeks) → score may regress to the generic CVSS interpretation
-⚠️ Deeply custom internal CVEs → the LLM may not know the specifics; review manually
+- A generic or sparse `config.yaml` gets generic answers.
+- A field left out takes its fallback on every finding, as the **[config.yaml reference](../reference/config-schema.md)** states it; the run summary counts each use.
+- Claiming a control that is absent (`waf`, `ddos_protection`, `segmentation`, `zero_trust`, `antivirus`) can lower ratings.
+- For a CVE newer than the model, or a custom internal one, the answers rest on the scanner's text alone.
 
 ---
 
 ## So what do I do with CVSS?
 
-CVSS still matters as the **input**. Your scanner produces it, Vens reads it, and the LLM uses it as a baseline before applying your context. You don't have to choose between the two — Vens is _CVSS plus context_, not CVSS replaced.
+Keep it. vens reads the CVSS v3 vectors, not the base score: their C, I and A metrics set three of the 16 factors. vens is _CVSS plus context_, not CVSS replaced.
 
 ---
 
 ## Next
 
 - Put this into practice: **[Prioritize a CVE backlog](../guides/prioritize-cves.md)**
-- Refine your context: **[Describe your system context](../guides/configuration.md)**
+- The exact rules: **[How vens rates a CVE](../reference/scoring.md)**

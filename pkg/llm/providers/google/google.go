@@ -19,9 +19,11 @@ package google
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"strings"
 
 	"google.golang.org/genai"
 
@@ -63,8 +65,8 @@ func (c *Client) Generate(ctx context.Context, req llm.Request) (string, error) 
 	}
 
 	if len(req.Schema) > 0 {
-		var schema any
-		if err := json.Unmarshal(req.Schema, &schema); err != nil {
+		schema, err := orderedSchema(req.Schema)
+		if err != nil {
 			return "", fmt.Errorf("google: invalid schema: %w", err)
 		}
 		cfg.ResponseJsonSchema = schema
@@ -74,13 +76,21 @@ func (c *Client) Generate(ctx context.Context, req llm.Request) (string, error) 
 		// SystemInstruction is a dedicated system turn; its role is ignored.
 		cfg.SystemInstruction = genai.NewContentFromText(req.System, "")
 	}
-	cfg.Temperature = genai.Ptr(float32(req.Temperature))
+	// Only forward temperature when the user passed --llm-temperature;
+	// without the flag nothing is sent and Gemini uses its own default.
+	if req.Temperature != nil {
+		cfg.Temperature = genai.Ptr(float32(*req.Temperature))
+	}
 	if req.Seed != 0 {
 		cfg.Seed = genai.Ptr(int32(req.Seed))
 	}
 
 	resp, err := c.genai.Models.GenerateContent(ctx, c.model, genai.Text(req.Human), cfg)
 	if err != nil {
+		if detail, ok := unsupportedStructuredOutput(err); ok {
+			return "", fmt.Errorf("google: %q: %w, see docs/concepts/choosing-a-model.md (%s)",
+				c.model, llm.ErrUnsupportedStructuredOutput, detail)
+		}
 		return "", fmt.Errorf("google: generate content: %w", err)
 	}
 	if len(resp.Candidates) > 0 && resp.Candidates[0].FinishReason == genai.FinishReasonMaxTokens {
@@ -103,4 +113,20 @@ func (c *Client) Generate(ctx context.Context, req llm.Request) (string, error) 
 	}
 
 	return text, nil
+}
+
+func unsupportedStructuredOutput(err error) (string, bool) {
+	var apiErr genai.APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != http.StatusBadRequest {
+		return "", false
+	}
+	// Gemini names the field in either case, and says "Json mode" when the
+	// whole feature is missing; folding underscores covers both spellings.
+	msg := strings.ToLower(strings.ReplaceAll(apiErr.Message, "_", ""))
+	for _, s := range []string{"responsejsonschema", "responseschema", "json mode"} {
+		if strings.Contains(msg, s) {
+			return apiErr.Message, true
+		}
+	}
+	return "", false
 }

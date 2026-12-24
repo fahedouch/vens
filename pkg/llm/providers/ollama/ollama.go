@@ -58,13 +58,22 @@ func (c *Client) Generate(ctx context.Context, req llm.Request) (string, error) 
 		},
 		Stream: &stream,
 	}
+	// Ollama constrains decoding server-side, so any model takes Format and there
+	// is no llm.ErrUnsupportedStructuredOutput rejection to translate.
 	if len(req.Schema) > 0 {
 		chatReq.Format = req.Schema
 	}
 
-	chatReq.Options = map[string]any{"temperature": req.Temperature}
-	if req.Seed != 0 {
-		chatReq.Options["seed"] = req.Seed
+	// Only forward temperature when the user passed --llm-temperature;
+	// without the flag nothing is sent and Ollama uses its own default.
+	if req.Temperature != nil || req.Seed != 0 {
+		chatReq.Options = map[string]any{}
+		if req.Temperature != nil {
+			chatReq.Options["temperature"] = *req.Temperature
+		}
+		if req.Seed != 0 {
+			chatReq.Options["seed"] = req.Seed
+		}
 	}
 
 	var sb strings.Builder

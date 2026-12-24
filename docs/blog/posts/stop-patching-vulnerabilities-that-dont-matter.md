@@ -41,7 +41,11 @@ trivy image python:3.11-slim --format json --output report.json
 
 ### 3. Describe your system in a [`config.yaml`](https://github.com/venslabs/vens/blob/main/examples/quickstart/config.yaml)
 
+*Updated for schema 2: since vens v0.7.0 the file starts with `schema_version: 2`, and `detection` replaces `ids`, which moves no score; see [Migrating from vens v0.6](../../reference/config-schema.md#migrating).*
+
 ```yaml
+schema_version: 2
+
 project:
   name: "my-api"
   description: "Customer-facing REST API"
@@ -51,9 +55,12 @@ context:
   data_sensitivity: "high"                # customer PII
   business_criticality: "high"            # business-critical service
   compliance_requirements: ["GDPR", "SOC2"]
+  detection:                              # not_logged | logged | logged_and_reviewed
+    network: "not_logged"
+    host: "not_logged"
+    application: "not_logged"
   controls:
     waf: true
-    ids: true
 ```
 
 ### 4. Run the contextual analysis
@@ -71,6 +78,8 @@ trivy vens generate --config-file config.yaml --sbom-serial-number "$SBOM_UUID" 
 
 Here is an extract of what vens generates:
 
+*Output of vens v0.6. Since v0.7.0 the vector holds the 16 OWASP levels vens computes from the model's answers, and the severity comes from OWASP's matrix; see [How vens rates a CVE](../../concepts/cvss-vs-owasp.md#how-vens-rates-a-cve).*
+
 ```json
 {
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
@@ -85,7 +94,7 @@ Here is an extract of what vens generates:
           "score": 45.5,
           "severity": "high",
           "method": "OWASP",
-          "vector": "SL:7/M:7/O:7/S:7/ED:6/EE:6/A:6/ID:3/LC:7/LI:7/LAV:7/LAC:7/FD:7/RD:7/NC:7/PV:7"
+          "vector": "SL:7/M:7/O:7/S:7/ED:6/EE:6/A:6/ID:6/LC:7/LI:7/LAV:7/LAC:7/FD:7/RD:7/NC:7/PV:7"
         }
       ]
     },
@@ -96,7 +105,7 @@ Here is an extract of what vens generates:
           "score": 10,
           "severity": "low",
           "method": "OWASP",
-          "vector": "SL:3/M:3/O:3/S:3/ED:2/EE:2/A:2/ID:7/LC:4/LI:4/LAV:4/LAC:4/FD:4/RD:4/NC:4/PV:4"
+          "vector": "SL:3/M:3/O:3/S:3/ED:2/EE:2/A:2/ID:2/LC:4/LI:4/LAV:4/LAC:4/FD:4/RD:4/NC:4/PV:4"
         }
       ]
     }

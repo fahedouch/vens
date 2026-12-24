@@ -1,9 +1,6 @@
 # Describe your system context
 
-**Who this is for:** anyone using Vens for the first time on a real system.
-**By the end of this page:** you can write a `config.yaml` that produces accurate, defensible OWASP scores.
-
-The context file is the **single most important input to Vens**. Good context → useful scores. Sloppy context → scores you can't trust.
+Every rating is computed from `config.yaml`, and vens applies what you declare, true or not: write what holds today, for the whole service.
 
 ---
 
@@ -12,6 +9,8 @@ The context file is the **single most important input to Vens**. Good context �
 A minimal, valid `config.yaml`:
 
 ```yaml
+schema_version: 2
+
 project:
   name: "my-service"
 
@@ -21,36 +20,13 @@ context:
   business_criticality: "high"
 ```
 
-Three required fields. That's enough to run. Add optional fields as you need more precision.
+It runs with three warnings: `traceability`, `detection` and `data_subjects` are left out, so vens uses their fallbacks, and `--strict` refuses it. Declare them [next](#what-is-in-place-traceability-detection-data_subjects), or let [`vens init`](../reference/init.md) ask you.
 
 ---
 
 ## The mental model
 
-Vens maps your context onto the four factors of the [OWASP Risk Rating methodology](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology):
-
-```
-              Likelihood × Impact
-                   │
-      ┌────────────┴────────────┐
-      │                         │
-  Likelihood                 Impact
-      │                         │
-  ┌───┴───┐                ┌────┴────┐
-  Threat  Vulnerability    Technical  Business
-  Agent   Factors          Impact     Impact
-```
-
-Your `config.yaml` fields feed these factors. Every field you add nudges the score of every CVE in the right direction.
-
-| Field | Affects | Why it matters |
-|---|---|---|
-| `exposure` | Threat Agent | An internet-facing service has more attackers than an internal tool. |
-| `data_sensitivity` | Technical Impact | Leaking PII is worse than leaking debug logs. |
-| `business_criticality` | Business Impact | Downtime on checkout is worse than downtime on a dashboard. |
-| `compliance_requirements` | Business Impact | GDPR fines raise the stakes. |
-| `controls.*` | Vulnerability Factors | A WAF makes some exploits harder. |
-| `notes` | Free-form context | Helps the LLM on edge cases. |
+Some fields are shown to the model and can move its answers; others, such as `detection`, vens reads alone and applies as declared: see [How vens rates a CVE](../concepts/cvss-vs-owasp.md#how-vens-rates-a-cve).
 
 ---
 
@@ -58,35 +34,37 @@ Your `config.yaml` fields feed these factors. Every field you add nudges the sco
 
 ### `exposure` — who can reach this system?
 
-| Value | Meaning |
-|---|---|
-| `internal` | Corporate network only, no external access |
-| `private` | Requires VPN or authenticated tunnel |
-| `internet` | Publicly accessible |
-
-**Rule of thumb:** if a stranger on the internet can send packets to it, pick `internet`.
+`internet` if a stranger on the internet can send it packets, `private` behind a VPN or an authenticated tunnel, `internal` on the corporate network only ([values](../reference/config-schema.md#contextexposure)).
 
 ### `data_sensitivity` — what data does it handle?
 
-| Value | Meaning |
-|---|---|
-| `low` | Public data |
-| `medium` | Internal data, limited confidentiality |
-| `high` | PII, financial data, customer information |
-| `critical` | Secrets, credentials, PHI, payment card data |
+The worst that leaks if the service is fully compromised: public data is `low`, internal data `medium`, PII, financial or customer data `high`, secrets, PHI or card data `critical` ([values](../reference/config-schema.md#contextdata_sensitivity)).
 
-**Rule of thumb:** what is the worst thing that leaks if this service is fully compromised?
+### `business_criticality` — what could an exploit cost the business?
 
-### `business_criticality` — what happens if it goes down?
+Each value declares the worst Financial damage and Reputation damage an exploit could cost ([table](../reference/config-schema.md#contextbusiness_criticality)). A breach that could bankrupt the business or damage the brand is `critical`. Since v0.7.0 that no longer means compliance-required: reconfirm yours.
 
-| Value | Meaning |
-|---|---|
-| `low` | Dev / test / experimental |
-| `medium` | Internal tools, non-essential services |
-| `high` | Customer-facing, important operations |
-| `critical` | Revenue-critical, compliance-required, core business |
+---
 
-**Rule of thumb:** if it stops, does someone get paged at 3am?
+## What is in place: traceability, detection, data_subjects
+
+Left out, each takes a fallback and vens warns at load: Loss of accountability from its `none` column, Intrusion detection at 9 on every finding, no cap on Privacy violation. The model never sees these fields: declare what is in place across the whole service, not what a policy requires.
+
+### `traceability` — does the service record who did what?
+
+`per_request` records each request's time and origin, `per_individual` also each user action with the user's identity, `none` neither. A gateway log counts if it covers every request ([values](../reference/config-schema.md#contexttraceability)).
+
+### `detection` — what records an attack attempt, channel by channel?
+
+Declare the three channels, `network`, `host` and `application`, or none. `logged` means nobody reviews the records; `logged_and_reviewed`, people do, or act on their alerts. An IDS or a SIEM under `controls` gives no credit ([values](../reference/config-schema.md#contextdetection)).
+
+### `data_subjects` — how many people's personal data can it read?
+
+The band, `none` to `millions`, of people whose data the service stores, sees pass through or can fetch. It caps Privacy violation, and declaring it rates every finding on its business impact ([values](../reference/config-schema.md#contextdata_subjects)).
+
+### `listener` — does it accept connections?
+
+`present` for a service others connect to, `absent` for a batch job, a command-line tool or a client. Left out, it reads `unknown` and nothing warns ([values](../reference/config-schema.md#contextlistener)).
 
 ---
 
@@ -94,145 +72,82 @@ Your `config.yaml` fields feed these factors. Every field you add nudges the sco
 
 ### `compliance_requirements`
 
-A list of regulations that apply. Vens knows these frameworks:
-
-`PCI-DSS`, `HIPAA`, `GDPR`, `SOX`, `ISO27001`, `FedRAMP`, `NIST`, `CCPA`, `SOC2`, `FISMA`, `ITAR`, `CMMC`
-
-```yaml
-compliance_requirements:
-  - "PCI-DSS"
-  - "GDPR"
-```
-
-**Impact:** CVEs touching confidentiality or integrity get an impact bump when compliance is relevant.
+The frameworks that apply, named in the Non-compliance question. An unknown name is refused: see the [supported values](../reference/config-schema.md#contextcompliance_requirements).
 
 ### `availability_requirement`
 
-How strict is your uptime target?
-
-| Value | Meaning |
-|---|---|
-| `low` | Best-effort |
-| `medium` | Business-hours SLA |
-| `high` | 24/7 required |
-| `critical` | Zero downtime, lives at risk |
-
-If omitted, Vens instructs the LLM to reuse `business_criticality` as the availability score. Set it explicitly only when availability needs differ from business criticality (e.g. an internal tool that absolutely cannot go down during trading hours).
-
-### `audit_requirement`
-
-Values: `low`, `medium`, `high`. Set to `high` for systems that need forensic-grade logging (financial, HIPAA). Raises the score of CVEs that affect accountability/logging.
+Your uptime target, `low` to `critical`, which sets how much the CVSS availability loss weighs. Left out, it weighs as for `high`, and nothing warns ([values](../reference/config-schema.md#contextavailability_requirement)).
 
 ### `controls` — what defenses are already in place?
 
-```yaml
-controls:
-  waf: true              # Web Application Firewall
-  ddos_protection: true  # DDoS mitigation (CloudFlare, AWS Shield...)
-  ids: true              # Intrusion Detection System
-  siem: true             # SIEM collecting logs
-  edr: false             # Endpoint Detection & Response
-  antivirus: false
-  segmentation: true     # Network micro-segmentation
-  zero_trust: false      # Zero-trust architecture
-```
-
-**Only set `true` for controls that are actually active in production.** Vens will lower scores for CVEs that the control neutralizes. Lying here produces false confidence.
-
-!!! warning
-    A WAF does **not** neutralize every web CVE. Vens knows that. Setting `waf: true` reduces scores for CVEs that WAFs typically block (SQL injection, XSS) — not for logic flaws or deserialization bugs.
+Only what is active in production. Five are shown to the model with their scope; a WAF's is SQL injection, XSS and path traversal, not a logic flaw. `ids`, `siem` and `edr` move no score ([scopes](../reference/config-schema.md#contextcontrols)).
 
 ### `notes` — free-form context
 
-```yaml
-notes: |
-  FastAPI backend on Python 3.11-slim. PostgreSQL on RDS.
-  SSL terminated at ALB. Rate limiting via API Gateway.
-  Container runs as non-root. Secrets from AWS Secrets Manager.
-```
-
-Anything an engineer would say in a threat modeling session. The LLM reads it and uses it on ambiguous CVEs.
-
-!!! warning "What goes in notes leaves your network"
-    When you use a cloud LLM provider, the `notes` field is sent **verbatim** to that provider alongside every batch of CVEs. Do not paste secrets, credentials, customer data, PHI, PII, or information your NDA/classification policy would forbid sharing with a third party. If any of that could reasonably appear in your `notes`, [use Ollama locally](../getting-started/installation.md#configure-an-llm-provider) — nothing leaves your network. See [Privacy and data flow](../concepts/privacy-and-data-flow.md) for the full list of what is (and isn't) sent to the LLM.
+What an engineer would say in a threat-modeling session. Every question shows it, and a cloud provider gets it verbatim: keep secrets and personal data out ([Privacy and data flow](../concepts/privacy-and-data-flow.md)). A note that a CVE is unreachable sets no VEX status: vens does not handle reachability.
 
 ---
 
 ## A complete, production-ready example
 
 ```yaml
+schema_version: 2
+
 project:
   name: "checkout-api"
-  description: "Public-facing checkout service, handles payment card data"
 
 context:
   exposure: "internet"
   data_sensitivity: "critical"
   business_criticality: "critical"
   availability_requirement: "high"
-  audit_requirement: "high"
 
   compliance_requirements:
     - "PCI-DSS"
     - "GDPR"
-    - "SOC2"
+
+  listener: "present"
+  data_subjects: "millions"
+  detection:
+    network: "logged_and_reviewed"
+    host: "logged"
+    application: "logged_and_reviewed"
+  traceability: "per_individual"
 
   controls:
     waf: true
     ddos_protection: true
-    ids: true
-    siem: true
     segmentation: true
 
   notes: |
-    FastAPI on Python 3.11-slim behind AWS ALB with AWS WAF (OWASP ruleset).
-    PostgreSQL on RDS in private subnet. 3-AZ deployment. Container runs
-    as non-root. Secrets from Secrets Manager. No direct DB access from
-    outside VPC. Payment tokenization via Stripe — raw card data never
-    stored. PCI scope is limited to this service.
+    Behind an AWS ALB and WAF. PostgreSQL in a private subnet.
+    Card numbers are tokenized by the payment provider, never stored.
 ```
 
 ---
 
 ## Anti-patterns
 
-❌ **Copy-pasting the same config everywhere.** Your dev API and your prod checkout service should not have the same context. Different criticality → different scores.
-
-❌ **Setting all controls to `true` "just in case".** You'll get optimistic scores that miss real risk.
-
-❌ **Leaving `notes` empty on complex systems.** The LLM does better with 2 sentences of architecture than with nothing.
-
-❌ **Using `internet` for everything.** Internal services with `internal` exposure produce very different — and more accurate — scoring.
+- **One config for every service.** A dev API and a production checkout do not share a context.
+- **Controls set to `true` just in case.** A control claimed but absent can lower ratings.
+- **What a policy requires.** Required audit logs, or a SIEM bought last quarter, do not make this service's attempts recorded and reviewed.
+- **Fallback fields left out.** If the worst case is true, declare it (`traceability: none`, every channel `not_logged`, `data_subjects: millions`): the same levels, no warning, and `data_subjects` moves every finding to its business impact.
+- **Empty `notes` on a complex system.** The model judges your architecture from the other fields alone.
+- **`internet` for everything.** An internal service declared `internal` gets a lower Size.
 
 ---
 
 ## Managing multiple services
 
-Once you have more than one service scanned by Vens, copy-pasting the same `config.yaml` everywhere is the first mistake to avoid. A dev sandbox and a production checkout service should **not** share context — different criticality, different exposure, different compliance scope. The scores you get out of Vens are only as accurate as that per-service distinction.
-
-The pattern that works:
-
-- **One `config.yaml` per service, lives in the service's own repository**, typically under `.vens/config.yaml`. It ships and versions with the code it describes.
-- **A canonical CycloneDX SBOM per service**: pass its `serialNumber` to [`--sbom-serial-number`](../reference/generate.md#--sbom-serial-number-urnuuid) so each `affects` entry in the VEX resolves back to that SBOM via BOM-Link. Reuse the same SBOM across rescans of the same artefact for stable references.
-- If you have genuinely shared defaults across many services (e.g. every fintech service under the same compliance perimeter), maintain a **template** in a central repo and have services vendor it with a short delta file on top. Avoid inheritance engines — YAML merging is a maintenance trap.
-- If you maintain an internal platform, publish a **tiered catalogue** (`dev-sandbox.yaml`, `internal-tool.yaml`, `customer-facing.yaml`, `pci-scope.yaml`) and let service owners pick the closest one as their starting point.
+One `config.yaml` per service, in its repository, often as `.vens/config.yaml`, and one SBOM serial per service ([`--sbom-serial-number`](../reference/generate.md#-sbom-serial-number-urnuuid)). For shared defaults, keep a template per tier that services copy.
 
 ## Governing your context file
 
-`config.yaml` is a security artefact as much as an operational one: a wrong value silently changes the risk scores your team sees. Treat it accordingly.
-
-- **Version it.** It belongs in Git, committed alongside the service.
-- **Review it.** Add a `CODEOWNERS` entry so the security team (or a specific reviewer) must approve any PR touching `.vens/config.yaml`. This is where `exposure: internal → internet` sneaks in.
-- **Log changes.** The PR history on the file is your audit log. Do not edit it out of band.
-- **Restrict who can run Vens with alternate configs.** In CI, pin the path to the repo-committed file (`--config-file .vens/config.yaml`). Do not let ad-hoc configs land in production artefacts.
-- **Tie it to incidents.** When something goes wrong and a CVE is later exploited, the `config.yaml` content at the time of the scan — recoverable from `git show <sha>:.vens/config.yaml` — is your defensible record of what Vens knew about your system.
-
-See [Privacy and data flow](../concepts/privacy-and-data-flow.md) for what this file transmits to your LLM provider.
+A wrong value changes the ratings without a word. Review the file like code, with a `CODEOWNERS` entry on `.vens/config.yaml`; let CI read only the committed file; its Git history records what vens knew at each scan.
 
 ---
 
 ## Next
 
-- See every field in one place: **[config.yaml reference](../reference/config-schema.md)**
-- Understand how the scores are computed: **[CVSS vs OWASP contextual](../concepts/cvss-vs-owasp.md)**
-- Understand what is sent to the LLM: **[Privacy and data flow](../concepts/privacy-and-data-flow.md)**
+- Every field: **[config.yaml reference](../reference/config-schema.md)**
+- What is sent to the model: **[Privacy and data flow](../concepts/privacy-and-data-flow.md)**

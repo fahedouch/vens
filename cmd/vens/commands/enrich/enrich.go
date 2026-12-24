@@ -15,12 +15,15 @@
 package enrich
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
 
 	"github.com/spf13/cobra"
+	"github.com/venslabs/vens/cmd/vens/version"
+	"github.com/venslabs/vens/pkg/sarif"
 	"github.com/venslabs/vens/pkg/trivypluginutil"
 	"github.com/venslabs/vens/pkg/vexenricher"
 )
@@ -28,8 +31,8 @@ import (
 func New() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:                   "enrich --vex VEX_FILE REPORT_FILE",
-		Short:                 "Enrich a Trivy report with VEX ratings",
-		Long:                  "Enrich a Trivy vulnerability report with VEX (Vulnerability Exploitability eXchange) ratings, applying only the ratings from the VEX document.",
+		Short:                 "Add VEX ratings to a Trivy report, or render it as SARIF",
+		Long:                  "Copy the OWASP ratings of a vens VEX into a Trivy vulnerability report, or render that report as SARIF 2.1.0 for GitHub code scanning and GitLab with --output-format sarif. Only the ratings of the VEX are applied, and no LLM is called.",
 		Example:               Example(),
 		RunE:                  action,
 		DisableFlagsInUseLine: true,
@@ -38,6 +41,7 @@ func New() *cobra.Command {
 	flags := cmd.Flags()
 	flags.String("vex", "", "Path to the VEX file (CycloneDX format)")
 	flags.String("output", "", "Output file path (if not specified, prints to stdout)")
+	flags.String("output-format", "trivy", "Output format ([trivy sarif]): the Trivy report with the ratings added, or SARIF for GitHub code scanning and GitLab")
 
 	_ = cmd.MarkFlagRequired("vex")
 
@@ -53,14 +57,18 @@ func Example() string {
   export OPENAI_API_KEY=...
   export OPENAI_MODEL=gpt-5.4-mini
 
-  trivy image nginx:1.25 --format=json --severity HIGH,CRITICAL > report.json
+  trivy image nginx:1.25 --format=json > report.json
+  SBOM_UUID="urn:uuid:$(uuidgen | tr '[:upper:]' '[:lower:]')"
 
-  %s generate --config-file config.yaml report.json vex.cdx.json
+  %s generate --config-file config.yaml --sbom-serial-number "$SBOM_UUID" report.json vex.cdx.json
   %s enrich --vex vex.cdx.json report.json
 
   # With output file
   %s enrich --vex vex.cdx.json --output enriched-report.json report.json
-`, exe, exe, exe)
+
+  # SARIF for GitHub code scanning: upload it instead of Trivy's SARIF, never both
+  %s enrich --vex vex.cdx.json --output-format sarif --output vens.sarif report.json
+`, exe, exe, exe, exe)
 }
 
 func action(cmd *cobra.Command, args []string) error {
@@ -82,6 +90,14 @@ func action(cmd *cobra.Command, args []string) error {
 	outputPath, err := flags.GetString("output")
 	if err != nil {
 		return err
+	}
+
+	outputFormat, err := flags.GetString("output-format")
+	if err != nil {
+		return err
+	}
+	if outputFormat != "trivy" && outputFormat != "sarif" {
+		return fmt.Errorf("unknown output format %q: use trivy or sarif", outputFormat)
 	}
 
 	reportPath := args[0]
@@ -109,10 +125,19 @@ func action(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to enrich report: %w", err)
 	}
 
-	// Marshal the enriched report
-	outputData, err := json.MarshalIndent(enrichedReport, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal enriched report: %w", err)
+	var outputData []byte
+	if outputFormat == "sarif" {
+		var buf bytes.Buffer
+		opts := sarif.Options{ToolVersion: version.GetVersion(), VEXBOMLink: enricher.BOMLink()}
+		if err := sarif.Render(&buf, enrichedReport, enricher, opts); err != nil {
+			return err
+		}
+		outputData = bytes.TrimRight(buf.Bytes(), "\n")
+	} else {
+		outputData, err = json.MarshalIndent(enrichedReport, "", "  ")
+		if err != nil {
+			return fmt.Errorf("failed to marshal enriched report: %w", err)
+		}
 	}
 
 	// Write output
@@ -121,8 +146,8 @@ func action(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to write output file: %w", err)
 		}
 		slog.InfoContext(ctx, "Enriched report written", "output", outputPath)
-	} else {
-		fmt.Println(string(outputData))
+	} else if _, err := fmt.Fprintln(os.Stdout, string(outputData)); err != nil {
+		return fmt.Errorf("failed to write output: %w", err)
 	}
 
 	return nil

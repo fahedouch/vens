@@ -10,10 +10,23 @@ cat <<-EOX
 The binaries were built automatically on GitHub Actions.
 
 ### Installation
-Extract the archive and move the binary to your PATH.
+As a Trivy plugin:
+\`\`\`bash
+trivy plugin install github.com/venslabs/vens
+trivy vens generate --help
+\`\`\`
+
+Standalone, from the archives below:
 \`\`\`bash
 tar -xzf vens-<VERSION>-<OS>-<ARCH>.tar.gz
 sudo mv vens /usr/local/bin/
+\`\`\`
+
+On Windows the archive holds \`vens.exe\`:
+\`\`\`powershell
+tar.exe -xzf vens-<VERSION>-windows-<ARCH>.tar.gz
+New-Item -ItemType Directory -Force "\$env:LOCALAPPDATA\\Programs\\vens" | Out-Null
+Move-Item -Force vens.exe "\$env:LOCALAPPDATA\\Programs\\vens\\"
 \`\`\`
 
 ### Verifying this release
@@ -34,6 +47,7 @@ A GitHub build-provenance attestation is also published; see the docs for verifi
 ## Quick start
 \`\`\`bash
 export OPENAI_API_KEY="your-key"
+vens init
 vens generate \\
   --config-file config.yaml \\
   --sbom-serial-number "urn:uuid:..." \\

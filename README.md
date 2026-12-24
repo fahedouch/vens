@@ -5,184 +5,103 @@
 [![GitHub Downloads][github-downloads-img]][release]
 [![Documentation][docs-img]][docs]
 
-# vens — Prioritize vulnerabilities by real risk, not just CVSS
+# vens — Rate each CVE by the context you declare
 
-**Your scanner found 300 CVEs. Which ones actually matter?** Vens takes a Trivy or Grype report, combines it with a description of _your_ system (exposure, data sensitivity, compliance, security controls), and scores every CVE based on its real risk to you — not just its generic severity.
-
-The output is a [CycloneDX VEX](https://www.ntia.gov/files/ntia/publications/vex_one-page_summary.pdf) file with [OWASP Risk Rating](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology) scores.
+vens re-rates the CVEs Trivy or Grype finds against the system you describe, with [OWASP Risk Rating](https://owasp.org/www-community/OWASP_Risk_Rating_Methodology). It writes the ratings to a [CycloneDX VEX](https://cyclonedx.org/capabilities/vex/) file that a CI gate can fail the build on, [Dependency-Track 5.1+](https://venslabs.github.io/vens/guides/dependency-track/) copies onto matching findings, and [DefectDojo](https://venslabs.github.io/vens/guides/defectdojo/) imports as findings with the vens severity.
 
 <p align="center">
-  <img src="docs/assets/vens-logic.png" alt="vens — scanner report + SBOM + system context, scored by an LLM into a CycloneDX VEX with OWASP ratings" width="720">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vens-logic-dark.png">
+    <img src="docs/assets/vens-logic.png" alt="vens reads a Trivy or Grype scan report and your config.yaml. An LLM picks fixed answers on up to 7 of the 16 OWASP factors, vens computes the severity in code and writes a CycloneDX VEX, one OWASP rating per CVE, that a CI gate, Dependency-Track and DefectDojo read, plus an optional CDXA audit trail" width="820">
+  </picture>
 </p>
 
 ## Why vens?
 
-OWASP scoring (`Risk = Likelihood × Impact`, 0-81) reflects your system's exposure, data sensitivity, and controls — not just generic CVE severity:
+The same CVE in two systems:
 
-| Scenario | CVSS (Generic) | OWASP (Contextual) | Why? |
-|-----|----------------|-------------------|------|
-| Generic RCE in a library whose vulnerable path is not executed | 8.8 HIGH | **10.0 LOW** ⬇️ | Not reachable in your runtime |
-| Info leak in a PII handler running under GDPR | 5.3 MEDIUM | **52.0 HIGH** ⬆️ | PII leak + compliance impact |
+| System | CVSS base | vens (OWASP) |
+|---|---|---|
+| Internal dashboard | 7.5 HIGH | **medium** · 19.2 |
+| Public checkout, GDPR | 7.5 HIGH | **high** · 32.9 |
 
-*Scores above are illustrative — actual scores depend on your `config.yaml` and the LLM model.*
+*Illustration, not a recorded run: one CVE, two `config.yaml` files. Both ratings are [worked out on the CVSS vs OWASP page](https://venslabs.github.io/vens/concepts/cvss-vs-owasp/#a-concrete-example).*
 
 ## Installation
 
-**[GitHub Action](https://github.com/marketplace/actions/vens-action):**
-```yaml
-- uses: venslabs/vens-action@v0.2.0   # check the marketplace for the latest tag; pin by SHA in production
-  with:
-    version: v0.4.0                   # vens binary version
-    config-file: .vens/config.yaml    # see docs/guides/configuration.md to author this file
-    input-report: report.json
-    sbom-serial-number: ${{ vars.SBOM_SERIAL }}
-    llm-provider: openai
-    llm-model: gpt-5.4-mini
-    llm-api-key: ${{ secrets.OPENAI_API_KEY }}
-    fail-on-severity: critical        # break the build on critical OWASP risk
-```
-
-See the [GitHub Actions guide](https://venslabs.github.io/vens/guides/github-actions/) for the full input/output reference.
-
-**Run Vens locally:**
-
 ```bash
-# Go install
 go install github.com/venslabs/vens/cmd/vens@latest
-
-# Or as a Trivy plugin (https://trivy.dev/docs/latest/plugin/)
+# or as a Trivy plugin, run as "trivy vens"
 trivy plugin install github.com/venslabs/vens
 ```
 
+In GitHub Actions, use [vens-action](https://github.com/marketplace/actions/vens-action): see the [GitHub Actions guide](https://venslabs.github.io/vens/guides/github-actions/).
+In GitLab CI, use the [vens component](https://gitlab.com/explore/catalog/venslabs/vens-component): see the [GitLab CI guide](https://venslabs.github.io/vens/guides/gitlab-ci/).
+
 ## Quick Example
 
-```bash
-# 1. Set up LLM (OpenAI shown — Anthropic, Google AI, or local Ollama also supported)
-export OPENAI_API_KEY="sk-..."
-export OPENAI_MODEL="gpt-5.4-mini"
+Describe your system in `config.yaml`, or let `vens init` write it:
 
-# 2. Scan with Trivy or Grype
-trivy image python:3.11-slim --format json --output report.json
-# or
-grype python:3.11-slim --output json --file report.json
-
-# 3. Use your CycloneDX SBOM's serialNumber (or generate an ad-hoc UUID for this quickstart)
-SBOM_SERIAL="urn:uuid:$(uuidgen | tr '[:upper:]' '[:lower:]')"
-
-# 4. Generate contextual risk scores
-vens generate --config-file config.yaml --sbom-serial-number "$SBOM_SERIAL" report.json output.vex.json
-
-# 5. Optionally fold the OWASP ratings back into the Trivy report
-vens enrich --vex output.vex.json report.json
+```yaml
+schema_version: 2
+project:
+  name: "my-api"
+context:
+  exposure: "internet"          # internal | private | internet
+  data_sensitivity: "high"      # low | medium | high | critical
+  business_criticality: "high"  # low | medium | high | critical
 ```
 
-Output is a [CycloneDX VEX](https://cyclonedx.org/capabilities/vex/) document; each vulnerability carries an OWASP rating:
+Scan, then rate. OpenAI is shown; for Anthropic, Google AI or local Ollama, pass [`--llm`](https://venslabs.github.io/vens/reference/generate/#-llm-provider) and that provider's variables.
+
+```bash
+export OPENAI_API_KEY="sk-..." OPENAI_MODEL="gpt-5.4-mini"
+trivy image python:3.11-slim --format json --output report.json
+
+# Your CycloneDX SBOM's serialNumber; a fresh UUID is fine for a first try
+SBOM_SERIAL="urn:uuid:$(uuidgen | tr '[:upper:]' '[:lower:]')"
+vens generate --config-file config.yaml --sbom-serial-number "$SBOM_SERIAL" report.json output.vex.json
+```
+
+Each CVE in `output.vex.json` gets a rating, like this one from the worked example:
 
 ```json
-{
-  "vulnerabilities": [{
-    "id": "CVE-XXXX-YYYY",
-    "source": { "name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-XXXX-YYYY" },
-    "ratings": [{
-      "method": "OWASP",
-      "score": 52.0,
-      "severity": "high",
-      "vector": "SL:7/M:7/O:7/S:7/ED:6/EE:6/A:6/ID:3/LC:7/LI:7/LAV:7/LAC:7/FD:7/RD:7/NC:7/PV:7"
-    }]
-  }]
-}
+"ratings": [{
+  "method": "OWASP",
+  "severity": "high",
+  "score": 32.9375,
+  "vector": "SL:9/M:4/O:9/S:9/ED:9/EE:5/A:9/ID:8/LC:2/LI:1/LAV:7/LAC:7/FD:7/RD:5/NC:2/PV:3"
+}]
 ```
 
-The per-CVE reasoning from the LLM is logged to stderr as the command runs, and is captured alongside prompts/responses when you pass `--debug-dir <path>`. It is intentionally not embedded in the VEX file to keep the document strictly CycloneDX-compliant. For a durable, auditable record of how each CVE was scored, pass `--attest` to also write a CycloneDX attestation next to the VEX.
+Sort by severity, then by score: [Prioritize a CVE backlog](https://venslabs.github.io/vens/guides/prioritize-cves/) shows how. To skip the scan, [examples/quickstart](examples/quickstart/) has a Trivy report of `python:3.11-slim`: 107 findings over 45 vulnerability ids.
 
 ## Configuration
 
-Create `config.yaml`:
-
-```yaml
-project:
-  name: "my-api"
-  description: "Customer-facing REST API"
-
-context:
-  exposure: "internet"              # internal | private | internet
-  data_sensitivity: "high"          # low | medium | high | critical
-  business_criticality: "high"      # low | medium | high | critical
-  compliance_requirements: ["GDPR", "SOC2"]
-  controls:
-    waf: true
-```
-
-**LLM Providers:**
-
-| Provider | Environment Variable |
-|----------|---------------------|
-| OpenAI (recommended) | `OPENAI_API_KEY` |
-| Anthropic | `ANTHROPIC_API_KEY` |
-| Ollama (local) | `OLLAMA_MODEL` |
-| Google AI | `GOOGLE_API_KEY` |
+The example leaves out `data_subjects`, `detection` and `traceability`: vens warns and uses a fallback for each. Every field is in the [config.yaml reference](https://venslabs.github.io/vens/reference/config-schema/); a file written for vens v0.6 needs the [migration](https://venslabs.github.io/vens/reference/config-schema/#migrating).
 
 ## Command Reference
 
-### `vens generate`
-
-Generate VEX with contextual OWASP scores:
-
-```bash
-vens generate --config-file config.yaml INPUT OUTPUT
-```
-
-**Supported scanners:**
-- ✅ **Trivy** - Auto-detected from JSON report format
-- ✅ **Grype** - Auto-detected from JSON report format
-
-**Key flags:**
-- `--config-file` (required) - Path to config.yaml
-- `--input-format` - Scanner format: `auto` | `trivy` | `grype` (default: `auto`)
-- `--llm` - LLM provider: `openai` | `anthropic` | `ollama` | `googleai` (default: `auto`)
-- `--llm-batch-size` - CVEs per request (default: `10`)
-- `--debug-dir` - Save prompts/responses for debugging
-- `--cyclonedx-spec-version` - CycloneDX spec version for the VEX output: `1.6` | `1.7` (default: `1.6`, which released Dependency-Track versions can ingest; opt up to `1.7` if your consumer supports it)
-- `--attest` - Emit a CycloneDX attestation sidecar recording how each CVE was scored (model, seed, prompt/input/config hashes, reasoning, raw response) for audit and reproduction
-
-### `vens enrich`
-
-Apply VEX scores to your Trivy report:
-
-```bash
-vens enrich --vex output.vex.json report.json
-```
-
----
+Every flag of [`vens generate`](https://venslabs.github.io/vens/reference/generate/), [`vens init`](https://venslabs.github.io/vens/reference/init/) and [`vens enrich`](https://venslabs.github.io/vens/reference/enrich/), which copies the ratings into a Trivy report, is on its reference page.
 
 ## Learn More
 
-- **[📖 Full Documentation](https://venslabs.github.io/vens/)** — installation, guides, reference
-- **[5-minute Quickstart](https://venslabs.github.io/vens/getting-started/quickstart/)** — your first VEX
-- **[Prioritize a CVE backlog](https://venslabs.github.io/vens/guides/prioritize-cves/)** — the common use case
-- **[CVSS vs OWASP contextual](https://venslabs.github.io/vens/concepts/cvss-vs-owasp/)** — why the scores move
-- **[Choosing an LLM](https://venslabs.github.io/vens/concepts/choosing-a-model/)** — which model to run, backed by a [benchmark](https://venslabs.github.io/vens/assets/vens-benchmark.pdf)
-- [Complete Example](examples/quickstart/) - 107 real CVEs comparison
-- [Trivy Plugin Guide](docs/TRIVY_PLUGIN.md) - Plugin usage
+- [Quickstart](https://venslabs.github.io/vens/getting-started/quickstart/): your first VEX
+- [config.yaml reference](https://venslabs.github.io/vens/reference/config-schema/): every field
+- [GitHub Actions](https://venslabs.github.io/vens/guides/github-actions/): rate and gate in CI
+- [GitLab CI](https://venslabs.github.io/vens/guides/gitlab-ci/): the same in a GitLab pipeline
+- [Dependency-Track](https://venslabs.github.io/vens/guides/dependency-track/): the ratings on your findings
+- [DefectDojo](https://venslabs.github.io/vens/guides/defectdojo/): findings with the vens severity
+- [Limitations](https://venslabs.github.io/vens/concepts/limitations/): vens does not check reachability, and the evaluation of v0.7.0 reads ["requirements not met"](https://github.com/venslabs/vens-kpi/tree/main/campaigns/v0.7.0-c3)
+- [Documentation](https://venslabs.github.io/vens/): installation, guides, reference
 
 ## Contributing
 
-Contributions are welcome. See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full contributor guide: development setup, coding standards, testing with the mock LLM, commit conventions, and the review process.
-
-Quick start for contributors:
-
-- **Good first issue?** Look for the [`good first issue`](https://github.com/venslabs/vens/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) label.
-- **Bug report?** Open an issue with the exact command, your `vens --version`, and (if possible) redacted `--debug-dir` output.
-- **Bigger change?** Open an issue first so we can agree on scope before you write the code.
-- **Security report?** See [SECURITY.md](SECURITY.md) — please do not open public issues for vulnerabilities.
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md), and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 
 Apache License 2.0 - See [LICENSE](LICENSE)
-
----
-
-**Focus on what matters. Patch smarter, not harder.**
 
 [docs-img]: https://img.shields.io/badge/docs-venslabs.github.io%2Fvens-blue?logo=readthedocs&logoColor=white
 [docs]: https://venslabs.github.io/vens/

@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -43,17 +42,41 @@ func New() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "generate INPUT OUTPUT",
 		Short: "Score CVEs by real risk, output CycloneDX VEX",
-		Long: `Generate Vulnerability-Exploitability eXchange (VEX) information using an LLM to prioritize CVEs based on risk.
+		Long: `Generate Vulnerability-Exploitability eXchange (VEX) information that rates each CVE by its OWASP risk
+in your deployment.
 
-The LLM analyzes each vulnerability using the project context hints you provide:
-- Exposure: How is the system exposed? (internal, private, internet)
-- Data Sensitivity: What type of data is handled? (low, medium, high, critical)
-- Business Criticality: How critical is the system? (low, medium, high, critical)
+config.yaml describes the deployment: how it is exposed, the data it handles, how critical it is, how
+many people's personal data it holds, and what logs and records an attack on it
+(https://venslabs.github.io/vens/reference/config-schema/).
 
-The LLM calculates the OWASP risk score (0-81) for each vulnerability using:
-  Risk = Likelihood × Impact
-  Where: Likelihood = (Threat Agent + Vulnerability Factor) / 2
-         Impact = (Technical Impact + Business Impact) / 2`,
+For each CVE, the LLM answers one question per OWASP factor it is asked, up to 7 of the 16, each from
+a closed list of named answers. vens sets the others from the scan report, the config or a fixed
+level, Loss of confidentiality, integrity and availability from the worst C, I and A of the CVE's
+CVSS v3 vectors, Financial damage and Reputation damage from what business_criticality declares at
+the CVE's worst technical loss, the highest of those three, then computes every level, the OWASP
+vector and the rating:
+  Likelihood = the average of the 8 threat agent and vulnerability factors
+  Impact     = the business impact when data_subjects is declared, the technical impact otherwise,
+               each the average of its 4 factors; each VEX vulnerability names it in vens:impact-basis
+  Severity   = OWASP's matrix of the likelihood and impact levels
+  Score      = Likelihood × Impact, a vens number, not OWASP's
+
+A missing input takes a fallback, counted in the run summary, unless --strict fails the run: an
+answer to a question read as cannot_tell, and Motive, Opportunity and Ease of exploit for a CVE
+with no description, count as the worst answer; undeclared, detection makes Intrusion detection 9,
+traceability makes Loss of accountability 7 or 9, and data_subjects leaves Privacy violation at the
+model's band and every finding rated on its technical impact; a CVE with no usable CVSS v3 vector
+has Loss of confidentiality, integrity and availability at 9, and so Financial damage and
+Reputation damage at the worst case business_criticality declares. Unset, availability_requirement
+reads Loss of availability in the primary services column, counted as
+availability_requirement_missing, and --strict does not fail the run for it. A CVE whose usable
+CVSS v3 vectors give C:N has Privacy violation at 3, not asked.
+
+A CVE whose description says it is disputed or not a security issue, or that the report rates low
+while NVD rates it high or critical, is flagged: one more call, the adjustment, when it has a field
+left to ask, may lower the Opportunity of a CVE with a description and, through a confidentiality
+question, Privacy violation, even below these fallbacks, and no other level. The adjustment's
+cannot_tell keeps the baseline: it is not counted and does not fail a --strict run.`,
 		Example:               Example(),
 		Args:                  cobra.ExactArgs(2),
 		RunE:                  action,
@@ -62,7 +85,7 @@ The LLM calculates the OWASP risk score (0-81) for each vulnerability using:
 
 	flags := cmd.Flags()
 	flags.String("llm", llm.Auto, fmt.Sprintf("LLM backend (%v)", llm.Names))
-	flags.Float64("llm-temperature", 0.0, "Temperature, forwarded to every provider (0.0 = deterministic)")
+	flags.Float64("llm-temperature", 0.0, "Sampling temperature, sent only when passed; otherwise each provider uses its own default. Some models reject it.")
 	flags.Int("llm-batch-size", generator.DefaultBatchSize, "LLM batch size")
 	flags.Int("llm-seed", 0, "Seed (0 means no explicit seed)")
 	flags.String("config-file", "", "Path to config.yaml file with OWASP factors")
@@ -73,6 +96,9 @@ The LLM calculates the OWASP risk score (0-81) for each vulnerability using:
 	flags.String("sbom-serial-number", "", "SBOM serial number for BOM-Link (format: urn:uuid:...)")
 	flags.Int("sbom-version", 1, "SBOM version for BOM-Link (default: 1)")
 	flags.Bool("attest", false, "Emit a CycloneDX Attestations (CDXA) sibling file with prompt hash, input hash, model, seed, raw LLM response")
+	flags.String("attest-signing-key", "", "Path to an unencrypted PKCS#8 PEM P-256 private key used to sign the --attest file (requires --attest)")
+	flags.String("attest-signing-key-id", "", "Optional key id label recorded in the signature (requires --attest-signing-key; default: SHA-256 fingerprint of the public key)")
+	flags.Bool("strict", false, "Fail a run that would use a worst-case fallback, and write no VEX or attestation: an undeclared data_subjects, detection or traceability; a CVE with no description, or with no usable CVSS v3 vector; or an answer to a question read as cannot_tell (the adjustment's cannot_tell keeps the baseline)")
 
 	return cmd
 }
@@ -87,12 +113,17 @@ func Example() string {
   export OPENAI_MODEL=gpt-5.4-mini
 
   # Scan an image and generate a vulnerability report
-  trivy image nginx:1.25 --format=json --severity HIGH,CRITICAL > report.json
+  trivy image nginx:1.25 --format=json > report.json
 
-  # Generate OWASP risk scores using LLM
-  %s generate --config-file config.yaml report.json output.cdx.json
+  # The serialNumber of the CycloneDX SBOM paired with this scan
+  # (jq -r .serialNumber sbom.cdx.json), or an ad-hoc one:
+  SBOM_UUID="urn:uuid:$(uuidgen | tr '[:upper:]' '[:lower:]')"
+
+  # Rate each CVE's OWASP risk with the LLM
+  %[1]s generate --config-file config.yaml --sbom-serial-number "$SBOM_UUID" report.json output.cdx.json
 
   # Example config.yaml:
+  # schema_version: %[2]d
   # project:
   #   name: "nginx-production"
   #   description: "Production web server"
@@ -101,7 +132,7 @@ func Example() string {
   #   data_sensitivity: "high"          # low | medium | high | critical
   #   business_criticality: "critical"  # low | medium | high | critical
   #   notes: "Handles customer PII"     # optional
-`, exe)
+`, exe, riskconfig.SchemaVersion)
 }
 
 func action(cmd *cobra.Command, args []string) error {
@@ -125,16 +156,35 @@ func action(cmd *cobra.Command, args []string) error {
 	if cfg == nil {
 		return fmt.Errorf("config file %q is empty or invalid", configPath)
 	}
+	// Before anything is spent: the run's counters come only once it ends.
+	for _, w := range cfg.Warnings() {
+		slog.WarnContext(ctx, w)
+	}
+	strict, err := flags.GetBool("strict")
+	if err != nil {
+		return err
+	}
+	// Refused at load, before any provider is set up: a missing API key must
+	// not come first.
+	if strict {
+		if err := generator.CheckStrictConfig(cfg); err != nil {
+			return err
+		}
+	}
 
 	slog.InfoContext(ctx, "Config loaded",
+		"schema_version", cfg.SchemaVersion,
 		"project", cfg.Project.Name,
 		"exposure", cfg.Context.Exposure,
 		"data_sensitivity", cfg.Context.DataSensitivity,
 		"business_criticality", cfg.Context.BusinessCriticality,
+		"listener", cfg.Context.Listener,
+		"undeclared", strings.Join(cfg.Undeclared(), ","),
 	)
 
 	var o generator.Opts
 	o.Config = cfg
+	o.Strict = strict
 
 	llmName, err := flags.GetString("llm")
 	if err != nil {
@@ -145,9 +195,16 @@ func action(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	o.Temperature, err = flags.GetFloat64("llm-temperature")
-	if err != nil {
-		return err
+	// Temperature is only forwarded when the user actually passed
+	// --llm-temperature: the 0.0 default is our choice, not the user's, and
+	// some models (Anthropic's current generation) reject an explicit
+	// temperature outright.
+	if flags.Changed("llm-temperature") {
+		t, err := flags.GetFloat64("llm-temperature")
+		if err != nil {
+			return err
+		}
+		o.Temperature = &t
 	}
 	o.BatchSize, err = flags.GetInt("llm-batch-size")
 	if err != nil {
@@ -163,6 +220,21 @@ func action(cmd *cobra.Command, args []string) error {
 	}
 
 	attestEnabled, err := flags.GetBool("attest")
+	if err != nil {
+		return err
+	}
+	attestSigningKeyPath, err := flags.GetString("attest-signing-key")
+	if err != nil {
+		return err
+	}
+	attestSigningKeyID, err := flags.GetString("attest-signing-key-id")
+	if err != nil {
+		return err
+	}
+	if flags.Changed("attest-signing-key") && attestSigningKeyPath == "" {
+		return fmt.Errorf("--attest-signing-key is empty")
+	}
+	attestSigner, err := resolveAttestSigner(attestEnabled, attestSigningKeyPath, attestSigningKeyID)
 	if err != nil {
 		return err
 	}
@@ -239,6 +311,8 @@ func action(cmd *cobra.Command, args []string) error {
 		newHandler = func(w io.Writer) outputhandler.OutputHandler {
 			return outputhandler.NewCycloneDxVexOutputHandler(w, sbomUUID, sbomVersion, vexUUID, specVersion)
 		}
+	case "sarif":
+		return fmt.Errorf("generate writes the VEX only: render it as SARIF with vens enrich --output-format sarif")
 	default:
 		return fmt.Errorf("unknown output format %q", outputFormat)
 	}
@@ -247,6 +321,10 @@ func action(cmd *cobra.Command, args []string) error {
 	vulns, err := reportScanner.Parse(inputB)
 	if err != nil {
 		return fmt.Errorf("failed to parse vulnerabilities: %w", err)
+	}
+
+	if err := checkBOMRefs(vulns); err != nil {
+		return err
 	}
 
 	// Flags are validated and the report has parsed; only now is it safe to
@@ -304,6 +382,7 @@ func action(cmd *cobra.Command, args []string) error {
 			VEXUUID:     vexUUID,
 			VEXVersion:  sbomVersion,
 			SpecVersion: specVersion,
+			Signer:      attestSigner,
 		})
 		g.SetAttestor(attestor)
 	}
@@ -347,11 +426,53 @@ func action(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// checkBOMRefs fails the run when a parsed vulnerability has no component
+// to point at (empty BOMRef). It runs before GenerateRiskScore so the run
+// never pays for LLM calls on a report that cannot produce a VEX; Close
+// keeps the same check as a backstop for ratings arriving by other paths.
+// A row with no VulnID is never scored, so it is left out here too.
+func checkBOMRefs(vulns []generator.Vulnerability) error {
+	var ids []string
+	for _, v := range vulns {
+		if v.VulnID != "" && v.BOMRef == "" {
+			ids = append(ids, v.VulnID)
+		}
+	}
+	return outputhandler.UnreferencedError("cannot generate VEX", ids)
+}
+
+// resolveAttestSigner validates --attest-signing-key / --attest-signing-key-id
+// fail-closed: a key without --attest, a key-id without a key, or an unreadable
+// / unsupported key is an error before any output is written.
+func resolveAttestSigner(attestEnabled bool, keyPath, keyID string) (*attestation.Signer, error) {
+	if keyID != "" && keyPath == "" {
+		return nil, fmt.Errorf("--attest-signing-key-id requires --attest-signing-key")
+	}
+	if keyPath == "" {
+		return nil, nil
+	}
+	if !attestEnabled {
+		return nil, fmt.Errorf("--attest-signing-key requires --attest")
+	}
+	key, err := attestation.LoadSigningKey(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	if keyID == "" {
+		keyID = attestation.DefaultKeyID(&key.PublicKey)
+	}
+	return &attestation.Signer{Key: key, KeyID: keyID}, nil
+}
+
+// TempPattern is the os.CreateTemp pattern of the temp file each output is
+// written to before it is renamed into place.
+const TempPattern = ".vens-*.tmp"
+
 // tempOutputFile creates a temp file next to outputPath (same directory, so
 // the later os.Rename stays on one filesystem and is atomic). The caller is
 // responsible for closing, renaming, or removing it.
 func tempOutputFile(outputPath string) (*os.File, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(outputPath), ".vens-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(outputPath), TempPattern)
 	if err != nil {
 		return nil, err
 	}
@@ -361,18 +482,6 @@ func tempOutputFile(outputPath string) (*os.File, error) {
 		return nil, err
 	}
 	return tmp, nil
-}
-
-// outputFileMode reports the permissions the output file should have: the
-// destination's existing mode when it already exists, otherwise the
-// 0666-before-umask mode os.Create would have produced.
-func outputFileMode(outputPath string) os.FileMode {
-	if fi, err := os.Stat(outputPath); err == nil {
-		return fi.Mode().Perm()
-	}
-	umask := syscall.Umask(0)
-	syscall.Umask(umask)
-	return 0o666 &^ os.FileMode(umask)
 }
 
 // extractSBOMMetadata extracts UUID and version from flags.

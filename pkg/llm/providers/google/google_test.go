@@ -22,10 +22,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/venslabs/vens/pkg/llm"
+	"github.com/venslabs/vens/pkg/llm/providers/internal/schematest"
 )
 
 const testModel = "gemini-2.5-flash"
@@ -35,6 +37,8 @@ type recordedReq struct {
 	apiKey string
 	body   map[string]any
 }
+
+func fptr(f float64) *float64 { return &f }
 
 func newTestServer(t *testing.T, status int, respBody string, rec *recordedReq) *httptest.Server {
 	t.Helper()
@@ -79,8 +83,9 @@ func firstPartText(content map[string]any) string {
 	return s
 }
 
-// The outgoing request carries the schema in responseJsonSchema, the system
-// instruction, an explicit temperature=0 and a non-zero seed.
+// The outgoing request carries the schema in responseJsonSchema, its property
+// order in propertyOrdering, the system instruction, an explicit temperature=0
+// and a non-zero seed.
 func TestGenerate_RequestShape(t *testing.T) {
 	var rec recordedReq
 	success := `{"candidates":[{"content":{"parts":[{"text":"{\"ok\":true}"}],"role":"model"},"finishReason":"STOP"}]}`
@@ -88,7 +93,7 @@ func TestGenerate_RequestShape(t *testing.T) {
 	c := newTestClient(t, srv.URL)
 
 	schema := json.RawMessage(`{"type":"object","properties":{"ok":{"type":"boolean"}},"additionalProperties":false}`)
-	req := llm.Request{System: "you are a scanner", Human: "score CVE-2021-1234", Schema: schema, Temperature: 0, Seed: 42}
+	req := llm.Request{System: "you are a scanner", Human: "score CVE-2021-1234", Schema: schema, Temperature: fptr(0), Seed: 42}
 
 	got, err := c.Generate(context.Background(), req)
 	if err != nil {
@@ -113,7 +118,7 @@ func TestGenerate_RequestShape(t *testing.T) {
 		t.Fatalf("responseMimeType = %v", gen["responseMimeType"])
 	}
 	var wantSchema any
-	_ = json.Unmarshal(schema, &wantSchema)
+	_ = json.Unmarshal([]byte(`{"type":"object","properties":{"ok":{"type":"boolean"}},"propertyOrdering":["ok"],"additionalProperties":false}`), &wantSchema)
 	if !reflect.DeepEqual(gen["responseJsonSchema"], wantSchema) {
 		t.Fatalf("responseJsonSchema = %#v", gen["responseJsonSchema"])
 	}
@@ -152,8 +157,26 @@ func TestGenerate_SeedOmittedWhenZero(t *testing.T) {
 	if _, ok := gen["seed"]; ok {
 		t.Fatal("seed must be omitted when req.Seed == 0")
 	}
-	if _, ok := gen["temperature"]; !ok {
-		t.Fatal("temperature must be present even at 0")
+	if _, ok := gen["temperature"]; ok {
+		t.Fatal("temperature must be omitted when --llm-temperature wasn't passed")
+	}
+}
+
+// An explicitly passed temperature is forwarded as-is, including non-zero
+// values (0 is already covered by TestGenerate_RequestShape).
+func TestGenerate_ForwardsExplicitTemperature(t *testing.T) {
+	var rec recordedReq
+	srv := newTestServer(t, http.StatusOK, `{"candidates":[{"content":{"parts":[{"text":"{}"}]},"finishReason":"STOP"}]}`, &rec)
+	c := newTestClient(t, srv.URL)
+	if _, err := c.Generate(context.Background(), llm.Request{Human: "hi", Temperature: fptr(0.7)}); err != nil {
+		t.Fatal(err)
+	}
+	gen, _ := rec.body["generationConfig"].(map[string]any)
+	if gen == nil {
+		t.Fatal("missing generationConfig")
+	}
+	if gen["temperature"] != float64(0.7) {
+		t.Fatalf("temperature = %v, want 0.7", gen["temperature"])
 	}
 }
 
@@ -194,4 +217,98 @@ func TestGenerate_Branches(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGenerate_UnsupportedStructuredOutput(t *testing.T) {
+	const body = `{"error":{"code":400,"message":"Json mode is not enabled for models/gemini-1.5-flash",` +
+		`"status":"INVALID_ARGUMENT"}}`
+	srv := newTestServer(t, http.StatusBadRequest, body, nil)
+	c := newTestClient(t, srv.URL)
+
+	_, err := c.Generate(context.Background(), llm.Request{Human: "x", Schema: json.RawMessage(`{"type":"object"}`)})
+	if !errors.Is(err, llm.ErrUnsupportedStructuredOutput) {
+		t.Fatalf("err = %v, want llm.ErrUnsupportedStructuredOutput", err)
+	}
+	for _, want := range []string{`"` + testModel + `"`, "choosing-a-model.md", "Json mode is not enabled"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+func TestGenerate_OtherBadRequestIsNotStructuredOutput(t *testing.T) {
+	const body = `{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}`
+	srv := newTestServer(t, http.StatusBadRequest, body, nil)
+	c := newTestClient(t, srv.URL)
+
+	_, err := c.Generate(context.Background(), llm.Request{Human: "x", Schema: json.RawMessage(`{"type":"object"}`)})
+	if err == nil {
+		t.Fatal("Generate: want an error")
+	}
+	if errors.Is(err, llm.ErrUnsupportedStructuredOutput) {
+		t.Errorf("err = %v, want it classified as a plain provider error", err)
+	}
+}
+
+// The SDK sends the schema through Go maps, which sort its keys, so the order
+// goes out as propertyOrdering lists: the answer object's names in the
+// frame's order, nested or at the root. Without the lists the schema is the
+// frame.
+func TestGenerate_SchemaKeepsPropertyOrder(t *testing.T) {
+	success := `{"candidates":[{"content":{"parts":[{"text":"{}"}],"role":"model"},"finishReason":"STOP"}]}`
+	for _, f := range schematest.Frames {
+		t.Run(f.Name, func(t *testing.T) {
+			frame := f.Read(t)
+			var rec recordedReq
+			c := newTestClient(t, newTestServer(t, http.StatusOK, success, &rec).URL)
+
+			if _, err := c.Generate(context.Background(), llm.Request{System: "s", Human: "h", Schema: frame}); err != nil {
+				t.Fatalf("Generate: %v", err)
+			}
+			gen, _ := rec.body["generationConfig"].(map[string]any)
+			sent := gen["responseJsonSchema"]
+			object, _ := sent.(map[string]any)
+			for _, name := range f.Object {
+				object, _ = object[name].(map[string]any)
+			}
+			list, _ := object["propertyOrdering"].([]any)
+			var order []string
+			for _, name := range list {
+				s, _ := name.(string)
+				order = append(order, s)
+			}
+			if !slices.Equal(order, f.Order) {
+				t.Errorf("propertyOrdering = %v, want %v", list, f.Order)
+			}
+
+			var want any
+			if err := json.Unmarshal(frame, &want); err != nil {
+				t.Fatal(err)
+			}
+			if got := withoutOrdering(sent); !reflect.DeepEqual(got, want) {
+				t.Errorf("schema sent, propertyOrdering aside:\n%v\nwant the frame:\n%v", got, want)
+			}
+		})
+	}
+}
+
+// withoutOrdering returns v with every propertyOrdering list left out.
+func withoutOrdering(v any) any {
+	switch v := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, e := range v {
+			if k != "propertyOrdering" {
+				out[k] = withoutOrdering(e)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, e := range v {
+			out[i] = withoutOrdering(e)
+		}
+		return out
+	}
+	return v
 }

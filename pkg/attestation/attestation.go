@@ -17,11 +17,13 @@
 package attestation
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,7 +37,10 @@ type Opts struct {
 	Provider    string
 	Model       string
 	Seed        int
-	Temperature float64
+	// Temperature is the sampling temperature the run used, nil when the
+	// user did not pass --llm-temperature (nothing was sent). A nil value
+	// omits the temperature field from the attestation.
+	Temperature *float64
 	InputHash   string
 	ConfigHash  string
 	VEXUUID     string
@@ -45,6 +50,9 @@ type Opts struct {
 	// (SpecVersion1_6).
 	SpecVersion cyclonedx.SpecVersion
 	Now         func() time.Time
+	// Signer, when non-nil, attaches a BOM-level JSF signature (ES256) before
+	// the attestation is written. Claim-level signatures are not produced.
+	Signer *Signer
 }
 
 // ClaimInput is one scored CVE/component assessment to attest.
@@ -77,8 +85,8 @@ type batchEvidence struct {
 }
 
 type claimEntry struct {
-	in          ClaimInput
-	evidenceRef string
+	in           ClaimInput
+	evidenceRefs []string
 }
 
 // HashInput returns the hex-encoded SHA-256 of b.
@@ -121,12 +129,13 @@ func (b *Builder) AddBatch(systemPrompt, humanPrompt string, rawResponse []byte)
 }
 
 // AddClaim records one assessment (a scored CVE on a component) backed by the
-// given evidence. The component is added to the target list once.
-func (b *Builder) AddClaim(evidenceRef string, c ClaimInput) {
+// evidence of every call that answered for it, in call order. The component
+// is added to the target list once.
+func (b *Builder) AddClaim(evidenceRefs []string, c ClaimInput) {
 	if c.CompRef == "" {
 		return // a claim must resolve to a target component
 	}
-	b.claims = append(b.claims, claimEntry{in: c, evidenceRef: evidenceRef})
+	b.claims = append(b.claims, claimEntry{in: c, evidenceRefs: slices.Clone(evidenceRefs)})
 	if b.seenTarget[c.CompRef] {
 		return
 	}
@@ -196,10 +205,30 @@ func (b *Builder) Write(w io.Writer) error {
 	}
 	bom.Declarations = decl
 
-	enc := cyclonedx.NewBOMEncoder(w, cyclonedx.BOMFileFormatJSON)
-	enc.SetPretty(true)
-	if err := enc.EncodeVersion(bom, b.opts.SpecVersion); err != nil {
-		return fmt.Errorf("attestation: encode: %w", err)
+	encode := func(bom *cyclonedx.BOM) ([]byte, error) {
+		var buf bytes.Buffer
+		enc := cyclonedx.NewBOMEncoder(&buf, cyclonedx.BOMFileFormatJSON)
+		enc.SetPretty(true)
+		if err := enc.EncodeVersion(bom, b.opts.SpecVersion); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
+	}
+	var out []byte
+	var err error
+	if b.opts.Signer != nil {
+		out, err = signBOM(bom, b.opts.Signer, encode)
+		if err != nil {
+			return err
+		}
+	} else {
+		out, err = encode(bom)
+		if err != nil {
+			return fmt.Errorf("attestation: encode: %w", err)
+		}
+	}
+	if _, err := w.Write(out); err != nil {
+		return fmt.Errorf("attestation: write: %w", err)
 	}
 	return nil
 }
@@ -213,10 +242,14 @@ func (b *Builder) evidence() *[]cyclonedx.DeclarationEvidence {
 			textData("provider", b.opts.Provider),
 			textData("model", b.opts.Model),
 			textData("seed", fmt.Sprintf("%d", b.opts.Seed)),
-			textData("temperature", fmt.Sprintf("%g", b.opts.Temperature)),
+		}
+		if b.opts.Temperature != nil {
+			data = append(data, textData("temperature", fmt.Sprintf("%g", *b.opts.Temperature)))
+		}
+		data = append(data,
 			textData("prompt_hash", e.promptHash),
 			textData("input_hash", b.opts.InputHash),
-		}
+		)
 		if b.opts.ConfigHash != "" {
 			data = append(data, textData("config_hash", b.opts.ConfigHash))
 		}
@@ -251,12 +284,18 @@ func (b *Builder) addClaims(decl *cyclonedx.Declarations) {
 	refs := make([]cyclonedx.BOMReference, 0, len(b.claims))
 	for i, c := range b.claims {
 		ref := fmt.Sprintf("claim-%d", i+1)
+		predicate := fmt.Sprintf("%s on %s %s assessed at OWASP risk %.2f (%s)",
+			c.in.VulnID, c.in.CompName, c.in.CompVersion, c.in.Score, c.in.Severity)
+		evidence := make([]cyclonedx.BOMReference, len(c.evidenceRefs))
+		for j, e := range c.evidenceRefs {
+			evidence[j] = cyclonedx.BOMReference(e)
+		}
 		claims = append(claims, cyclonedx.Claim{
 			BOMRef:    ref,
 			Target:    cyclonedx.BOMReference(c.in.CompRef),
-			Predicate: fmt.Sprintf("%s on %s %s assessed at OWASP risk %.2f (%s)", c.in.VulnID, c.in.CompName, c.in.CompVersion, c.in.Score, c.in.Severity),
+			Predicate: predicate,
 			Reasoning: c.in.Reasoning,
-			Evidence:  &[]cyclonedx.BOMReference{cyclonedx.BOMReference(c.evidenceRef)},
+			Evidence:  &evidence,
 		})
 		refs = append(refs, cyclonedx.BOMReference(ref))
 	}

@@ -12,27 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package generator provides LLM-based OWASP risk scoring for vulnerabilities.
-// The approach is inspired by github.com/AkihiroSuda/vexllm for LLM prompt structure.
+// Package generator rates the vulnerabilities of a scanner report in one
+// deployment by OWASP's Risk Rating Methodology. A model answers closed
+// questions about each CVE, one question per call; Go turns the answers, the
+// config and the CVE's CVSS vectors into the 16 levels, and the levels into
+// the vector, the severity and the score. Its batching of LLM calls is
+// inspired by github.com/AkihiroSuda/vexllm.
 package generator
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/CycloneDX/cyclonedx-go"
 	"github.com/venslabs/vens/pkg/attestation"
+	"github.com/venslabs/vens/pkg/contract"
+	"github.com/venslabs/vens/pkg/cvss"
 	"github.com/venslabs/vens/pkg/llm"
 	"github.com/venslabs/vens/pkg/outputhandler"
-	"github.com/venslabs/vens/pkg/owasp"
 	"github.com/venslabs/vens/pkg/riskconfig"
-	"github.com/venslabs/vens/pkg/vuln"
 )
 
 const (
@@ -55,82 +56,95 @@ type Vulnerability struct {
 	Severity         string // NVD/vendor severity
 	SourceName       string
 	SourceURL        string
-}
 
-// LLMVulnerability contains only the fields needed for LLM analysis.
-// This is sent to the LLM to minimize token usage.
-type LLMVulnerability struct {
-	VulnID           string `json:"vulnId"`
-	PkgID            string `json:"pkgId"`
-	PkgName          string `json:"pkgName"`
-	InstalledVersion string `json:"installedVersion,omitempty"`
-	FixedVersion     string `json:"fixedVersion,omitempty"`
-	Title            string `json:"title"`
-	Description      string `json:"description,omitempty"`
-	Severity         string `json:"severity,omitempty"` // NVD/vendor severity as context
-}
-
-// llmOutputEntry represents the LLM response for a single vulnerability.
-// The LLM rates each of the 4 OWASP factors (0-9 scale), and the final score
-// is calculated in Go code for mathematical accuracy.
-type llmOutputEntry struct {
-	VulnID             string  `json:"vulnId"`
-	ThreatAgentScore   float64 `json:"threat_agent_score"`  // 0-9: Threat actor factors (skill, motive, opportunity, size)
-	VulnerabilityScore float64 `json:"vulnerability_score"` // 0-9: Vulnerability factors (ease of discovery, ease of exploit)
-	TechnicalImpact    float64 `json:"technical_impact"`    // 0-9: Technical impact (loss of CIA)
-	BusinessImpact     float64 `json:"business_impact"`     // 0-9: Business impact (financial, reputation, compliance)
-	Reasoning          string  `json:"reasoning"`           // Brief explanation of the scoring
-}
-
-// llmOutput wraps the array of results from LLM.
-type llmOutput struct {
-	Results []llmOutputEntry `json:"results"`
+	// CVSS is every vector the row's advisory publishes, each with its source
+	// and version.
+	CVSS []cvss.Vector
+	// SeveritySource is where Severity comes from: Trivy's SeveritySource,
+	// the matched record's namespace on Grype.
+	SeveritySource string
+	// VendorSeverities is each source's own severity: Trivy's VendorSeverity,
+	// the related records' on Grype.
+	VendorSeverities []VendorSeverity
+	// Flags are the row's flags, which the scanner parser sets.
+	Flags Flags
 }
 
 // Opts configures the Generator.
 type Opts struct {
-	LLM         llm.Client
-	Temperature float64
-	BatchSize   int // Avoid high values to avoid rate limit
-	Seed        int
+	LLM llm.Client
+	// Temperature is the sampling temperature forwarded to the provider, nil
+	// when the user did not pass --llm-temperature.
+	Temperature *float64
+	// BatchSize is how many CVEs a batch holds: each of its calls asks one
+	// question about the batch's CVEs that get it.
+	BatchSize int
+	Seed      int
 
 	SleepOnRateLimit time.Duration
 	RetryOnRateLimit int
-	DebugDir         string
+	// DebugDir gets one run-* directory per Generator, holding the prompts
+	// and the raw response of every LLM call, and the run's answers.json.
+	DebugDir string
 
-	// Config carries user-provided context hints loaded from config.yaml.
+	// Config is the deployment, loaded from config.yaml.
 	Config *riskconfig.Config
+	// Strict refuses a run that would fall back to a worst case: a config
+	// leaving data_subjects, detection or traceability undeclared, and a CVE
+	// with no usable CVSS v3 vector or that no row describes, both before any
+	// call; then the first answer Go reads as cannot_tell, right after the
+	// call that gave it.
+	Strict bool
 }
 
 // Generator produces OWASP risk scores using LLM analysis.
 type Generator struct {
-	o        Opts
-	attestor *attestation.Builder
+	o Opts
+	// deployment is the config as the questions read it, and system the
+	// system prompt every call of the run shares.
+	deployment contract.Deployment
+	system     string
+	attestor   *attestation.Builder
+	// debugRunDir is this run's own directory under Opts.DebugDir, empty
+	// when debug files are off.
+	debugRunDir string
+	// debugCalls numbers the LLM calls written to debugRunDir. A split call,
+	// an ask-again and an adjustment are calls of their own (#359).
+	debugCalls int
 }
 
-// New creates a new Generator with the given options.
+// New creates a Generator. It refuses a config the questions cannot be
+// asked in and, for a strict run, one that leaves a field Go reads
+// undeclared, so that nothing is spent on a run that cannot finish.
 func New(o Opts) (*Generator, error) {
-	g := &Generator{
-		o: o,
-	}
-
-	if g.o.LLM == nil {
+	if o.LLM == nil {
 		return nil, errors.New("no model")
 	}
-	if g.o.BatchSize == 0 {
-		g.o.BatchSize = DefaultBatchSize
+	if o.Config == nil {
+		return nil, errors.New("config not initialized; load config.yaml first")
 	}
-	if g.o.SleepOnRateLimit == 0 {
-		g.o.SleepOnRateLimit = DefaultSleepOnRateLimit
+	d := deploymentOf(o.Config)
+	system, err := contract.SystemPrompt(d)
+	if err != nil {
+		return nil, fmt.Errorf("config: %w", err)
 	}
-	if g.o.RetryOnRateLimit == 0 {
-		g.o.RetryOnRateLimit = DefaultRetryOnRateLimit
-	}
-	if g.o.DebugDir != "" {
-		if err := os.MkdirAll(g.o.DebugDir, 0755); err != nil {
-			slog.Error("failed to create the debug dir", "error", err)
-			g.o.DebugDir = ""
+	if o.Strict {
+		if err := CheckStrictConfig(o.Config); err != nil {
+			return nil, err
 		}
+	}
+	if o.BatchSize == 0 {
+		o.BatchSize = DefaultBatchSize
+	}
+	if o.SleepOnRateLimit == 0 {
+		o.SleepOnRateLimit = DefaultSleepOnRateLimit
+	}
+	if o.RetryOnRateLimit == 0 {
+		o.RetryOnRateLimit = DefaultRetryOnRateLimit
+	}
+	g := &Generator{o: o, deployment: d, system: system}
+	if o.DebugDir != "" {
+		g.debugRunDir = newDebugRunDir(o.DebugDir)
 	}
 	return g, nil
 }
@@ -138,382 +152,51 @@ func New(o Opts) (*Generator, error) {
 // SetAttestor attaches an attestation Builder after construction. Pass nil to disable.
 func (g *Generator) SetAttestor(b *attestation.Builder) { g.attestor = b }
 
-// GenerateRiskScore generates contextual OWASP risk scores for the given vulnerabilities.
-// It uses the LLM to calculate the OWASP risk score for each vulnerability based on
-// the project context hints provided in config.yaml.
-func (g *Generator) GenerateRiskScore(ctx context.Context, vulns []Vulnerability, h func([]outputhandler.VulnRating) error) error {
-	return g.scoreInBatches(ctx, vulns, g.o.BatchSize, h)
-}
-
-// scoreInBatches scores vulns batchSize at a time. If a provider truncates a
-// batch at its output-token limit (llm.ErrTruncated), that batch is split in
-// half and retried; the split repeats on each further truncation, down to a
-// single CVE. Only a lone CVE that still truncates fails the run.
-func (g *Generator) scoreInBatches(ctx context.Context, vulns []Vulnerability, batchSize int, h func([]outputhandler.VulnRating) error) error {
-	if batchSize < 1 {
-		batchSize = 1
-	}
-	for i := 0; i < len(vulns); i += batchSize {
-		batch := vulns[i:min(i+batchSize, len(vulns))]
-		err := g.generateRiskScore(ctx, batch, h)
-		if err == nil {
-			continue
-		}
-		if errors.Is(err, llm.ErrTruncated) && len(batch) > 1 {
-			half := (len(batch) + 1) / 2
-			slog.WarnContext(ctx, "LLM truncated the batch; retrying with smaller batches",
-				"from", len(batch), "to", half)
-			if err := g.scoreInBatches(ctx, batch, half, h); err != nil {
-				return err
-			}
-			continue
-		}
+// GenerateRiskScore rates every CVE of the report. Rows are grouped by CVE in
+// first-seen scanner order and cut into batches of BatchSize CVEs. A batch
+// asks its questions, one call each in the declared order, then adjusts its
+// flagged CVEs, then hands h one rating per row. A run that stops never hands
+// h the stopped batch's ratings.
+func (g *Generator) GenerateRiskScore(ctx context.Context, vulns []Vulnerability, h func([]outputhandler.VulnRating) error) (err error) {
+	cves, err := g.plan(ctx, vulns)
+	if err != nil {
 		return err
 	}
-	return nil
-}
-
-func (g *Generator) generateRiskScore(ctx context.Context, vulnBatch []Vulnerability, h func([]outputhandler.VulnRating) error) error {
-	if g.o.Config == nil {
-		return errors.New("config not initialized; load config.yaml first")
-	}
-
-	// A CVE can affect several components in one batch, so group every component
-	// under its VulnID. Keying by VulnID alone would keep only the last one.
-	vulnsByID := make(map[string][]Vulnerability, len(vulnBatch))
-	llmBatch := make([]LLMVulnerability, len(vulnBatch))
-	for i, v := range vulnBatch {
-		vulnsByID[v.VulnID] = append(vulnsByID[v.VulnID], v)
-		llmBatch[i] = LLMVulnerability{
-			VulnID:           v.VulnID,
-			PkgID:            v.PkgID,
-			PkgName:          v.PkgName,
-			InstalledVersion: v.InstalledVersion,
-			FixedVersion:     v.FixedVersion,
-			Title:            v.Title,
-			Description:      v.Description,
-			Severity:         v.Severity,
+	run := newScoringRun()
+	// Logged and written on a failed run too, the one usually debugged.
+	defer func() {
+		run.summarize(ctx, len(vulns), len(cves), err)
+		g.writeAnswers(ctx, run)
+	}()
+	if g.o.Strict {
+		if err := preflight(cves); err != nil {
+			return err
 		}
 	}
-
-	scores, evidenceRef, err := g.evaluateOWASPScores(ctx, llmBatch)
-	if err != nil {
-		return fmt.Errorf("LLM evaluation failed: %w", err)
+	if ids := undescribed(cves); len(ids) > 0 {
+		slog.WarnContext(ctx, "No description in the scanner's report; Motive, Opportunity and Ease of exploit are not asked, each at its worst level",
+			"cves", len(ids), "vulns", strings.Join(ids, ","))
 	}
-
-	group := make([]outputhandler.VulnRating, 0, len(vulnBatch))
-	scored := make(map[string]bool)
-	for _, entry := range scores {
-		if entry.VulnID == "" || scored[entry.VulnID] {
-			continue
-		}
-		scored[entry.VulnID] = true
-
-		// Calculate final OWASP score using the formula:
-		// Risk = Likelihood × Impact = ((ThreatAgent + Vulnerability)/2) × ((TechImpact + BusinessImpact)/2)
-		likelihoodScore := (entry.ThreatAgentScore + entry.VulnerabilityScore) / 2.0
-		impactScore := (entry.TechnicalImpact + entry.BusinessImpact) / 2.0
-		owaspScore := likelihoodScore * impactScore // Range: 0-81
-
-		score := clampScore(owaspScore)
-		severity := riskconfig.RiskSeverity(score)
-
-		// Generate OWASP RR vector in standard format
-		vector := owasp.FromAggregatedScores(
-			entry.ThreatAgentScore,
-			entry.VulnerabilityScore,
-			entry.TechnicalImpact,
-			entry.BusinessImpact,
+	if ids := vectorless(cves); len(ids) > 0 {
+		slog.WarnContext(ctx, "No usable CVSS v3 vector in the scanner's report; Loss of confidentiality, integrity and availability take their worst level",
+			"cves", len(ids), "vulns", strings.Join(ids, ","))
+	}
+	size := max(g.o.BatchSize, 1)
+	for start := 0; start < len(cves); start += size {
+		batch := cves[start:min(start+size, len(cves))]
+		slog.DebugContext(ctx, "scoring batch",
+			"cves", len(batch),
+			"vulns", strings.Join(cveIDs(batch), ","),
 		)
-		vectorString := vector.String()
-
-		comps := vulnsByID[entry.VulnID]
-		if len(comps) == 0 {
-			// Keep one rating even when the CVE isn't in the batch map (unchanged).
-			comps = []Vulnerability{{VulnID: entry.VulnID}}
+		ratings, err := g.scoreBatch(ctx, run, batch)
+		if err != nil {
+			return err
 		}
-		for _, v := range comps {
-			slog.InfoContext(ctx, "Scored vulnerability",
-				"vuln", entry.VulnID,
-				"pkg", v.BOMRef,
-				"score", fmt.Sprintf("%.1f", score),
-				"severity", severity,
-				"vector", vectorString,
-			)
-
-			var source *cyclonedx.Source
-			if v.SourceName != "" {
-				source = &cyclonedx.Source{
-					Name: v.SourceName,
-					URL:  v.SourceURL,
-				}
-			} else {
-				source = vuln.Source(entry.VulnID)
-			}
-
-			s := score
-			group = append(group, outputhandler.VulnRating{
-				VulnID: entry.VulnID,
-				BOMRef: v.BOMRef,
-				Rating: cyclonedx.VulnerabilityRating{
-					Method:   cyclonedx.ScoringMethodOWASP,
-					Score:    &s,
-					Severity: cyclonedx.Severity(severity),
-					Vector:   vectorString,
-				},
-				Source: source,
-			})
-
-			if g.attestor != nil {
-				g.attestor.AddClaim(evidenceRef, attestation.ClaimInput{
-					VulnID:      entry.VulnID,
-					CompRef:     v.BOMRef,
-					CompName:    v.PkgName,
-					CompVersion: v.InstalledVersion,
-					PURL:        v.BOMRef,
-					Score:       score,
-					Severity:    severity,
-					Reasoning:   entry.Reasoning,
-				})
+		if h != nil && len(ratings) > 0 {
+			if err := h(ratings); err != nil {
+				return err
 			}
 		}
 	}
-
-	if len(group) == 0 {
-		return nil
-	}
-	if h != nil {
-		return h(group)
-	}
 	return nil
-}
-
-// evaluateOWASPScores calls the LLM to calculate the OWASP risk score for each vulnerability.
-// The LLM uses the project context hints to determine the appropriate score.
-func (g *Generator) evaluateOWASPScores(ctx context.Context, vulns []LLMVulnerability) ([]llmOutputEntry, string, error) {
-	if g.o.LLM == nil {
-		return nil, "", errors.New("no LLM configured")
-	}
-
-	systemPrompt := g.buildSystemPrompt()
-
-	// Build the JSON schema for structured output and embed it in the prompt so
-	// the contract is self-documented even for weaker models.
-	schema := g.buildOutputSchema()
-	systemPrompt += "#### Output format: JSON Schema\n"
-	systemPrompt += string(schema) + "\n"
-	systemPrompt += "#### Output Example\n"
-	systemPrompt += "```json\n" + g.buildOutputExample() + "\n```\n"
-
-	vulnsJSON, err := json.Marshal(vulns)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to marshal vulnerabilities: %w", err)
-	}
-	humanPrompt := string(vulnsJSON)
-
-	if g.o.DebugDir != "" {
-		if err := os.WriteFile(filepath.Join(g.o.DebugDir, "system.prompt"), []byte(systemPrompt), 0644); err != nil {
-			slog.ErrorContext(ctx, "failed to write system.prompt", "error", err)
-		}
-		if err := os.WriteFile(filepath.Join(g.o.DebugDir, "human.prompt"), []byte(humanPrompt), 0644); err != nil {
-			slog.ErrorContext(ctx, "failed to write human.prompt", "error", err)
-		}
-	}
-
-	req := llm.Request{
-		System:      systemPrompt,
-		Human:       humanPrompt,
-		Schema:      schema,
-		Temperature: g.o.Temperature,
-		Seed:        g.o.Seed,
-	}
-
-	var raw string
-	if err := llm.RetryOnRateLimit(ctx, g.o.SleepOnRateLimit, g.o.RetryOnRateLimit, func(c context.Context) error {
-		var e error
-		raw, e = g.o.LLM.Generate(c, req)
-		return e
-	}); err != nil {
-		return nil, "", err
-	}
-
-	var evidenceRef string
-	if g.attestor != nil {
-		evidenceRef = g.attestor.AddBatch(systemPrompt, humanPrompt, []byte(raw))
-	}
-
-	var resp llmOutput
-	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
-		return nil, "", fmt.Errorf("unable to parse LLM output: %w: %q", err, raw)
-	}
-
-	for i := range resp.Results {
-		entry := &resp.Results[i]
-
-		entry.ThreatAgentScore = clampScore09(entry.ThreatAgentScore)
-		entry.VulnerabilityScore = clampScore09(entry.VulnerabilityScore)
-		entry.TechnicalImpact = clampScore09(entry.TechnicalImpact)
-		entry.BusinessImpact = clampScore09(entry.BusinessImpact)
-
-		slog.DebugContext(ctx, "owasp_components",
-			"vuln", entry.VulnID,
-			"threat_agent", entry.ThreatAgentScore,
-			"vulnerability", entry.VulnerabilityScore,
-			"technical_impact", entry.TechnicalImpact,
-			"business_impact", entry.BusinessImpact,
-			"reasoning", entry.Reasoning,
-		)
-	}
-
-	return resp.Results, evidenceRef, nil
-}
-
-// buildSystemPrompt creates the system prompt for OWASP score calculation.
-// Inspired by github.com/AkihiroSuda/vexllm prompt structure.
-func (g *Generator) buildSystemPrompt() string {
-	prompt := `You are a talented security expert scoring vulnerabilities using OWASP Risk Rating Methodology.
-
-SYSTEM CONTEXT:
-`
-	if g.o.Config != nil {
-		prompt += g.o.Config.FormatForLLM()
-	}
-
-	prompt += `
-TASK: For EACH vulnerability, analyze its specific characteristics and score 4 factors (0-9):
-
-1. THREAT_AGENT (Who can exploit THIS vuln in THIS system?)
-   - Consider: Does system exposure match vuln attack vector?
-   - Internet-exposed remote vuln: 7-9 | Private network local vuln: 3-5 | Mismatch: lower
-   - Adjust for attacker motivation based on business value
-
-2. VULNERABILITY (How exploitable is THIS specific vuln?)
-   CRITICAL: Score the ACTUAL vulnerability, not the system
-   - Analyze: CVE/description reveals public exploits? Known PoC? Automated scanners detect it?
-   - Easy discovery + exploit available: 7-9 | Requires expertise: 4-6 | Theoretical/complex: 1-3`
-
-	if g.o.Config != nil {
-		controls := g.o.Config.Context.Controls
-		hasControls := controls.WAF || controls.IDS || controls.EDR || controls.Segmentation || controls.ZeroTrust
-		if hasControls {
-			prompt += `
-   - Reduce if controls block this vuln type (WAF blocks web exploits, IDS detects network attacks)`
-		}
-	}
-
-	prompt += `
-
-3. TECHNICAL_IMPACT (What does THIS vuln compromise?)
-   - Identify what the vulnerability exposes (confidentiality/integrity/availability/accountability)
-   - Map impact to system sensitivity:`
-
-	prompt += `
-     * C/I breach: score = data_sensitivity`
-	if g.o.Config != nil && g.o.Config.Context.AvailabilityRequirement != nil {
-		prompt += `
-     * Availability loss: score = availability_requirement`
-	} else {
-		prompt += `
-     * Availability loss: score = business_criticality`
-	}
-	if g.o.Config != nil && g.o.Config.Context.AuditRequirement != nil {
-		prompt += `
-     * Accountability loss: score = audit_requirement`
-	}
-
-	prompt += `
-   - Return highest applicable score
-
-4. BUSINESS_IMPACT (Business damage if THIS vuln exploited?)
-   - Base: business_criticality`
-
-	if g.o.Config != nil && len(g.o.Config.Context.ComplianceRequirements) > 0 {
-		prompt += `
-   - +2 if vuln triggers compliance violation (data breach/audit failure)`
-	}
-	prompt += `
-   - Cap at 9
-
-SCORING SCALE: low:1-3, medium:4-6, high:7-8, critical:9
-OUTPUT: 4 scores (0-9) + brief reasoning for THIS specific vulnerability in THIS context.
-`
-	return prompt
-}
-
-// buildOutputSchema returns the JSON Schema the LLM output must satisfy.
-// Every property is required and additionalProperties is false so the schema is
-// valid for OpenAI strict mode; the same document is then enforced natively by
-// each provider.
-func (g *Generator) buildOutputSchema() json.RawMessage {
-	return json.RawMessage(outputSchema)
-}
-
-const outputSchema = `{
-  "type": "object",
-  "additionalProperties": false,
-  "properties": {
-    "results": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "vulnId": {"type": "string", "description": "The vulnerability ID from the input (e.g., CVE-2024-1234)"},
-          "threat_agent_score": {"type": "number", "description": "Threat Agent score (0-9): skill level, motive, opportunity, size"},
-          "vulnerability_score": {"type": "number", "description": "Vulnerability score (0-9): ease of discovery, ease of exploit"},
-          "technical_impact": {"type": "number", "description": "Technical Impact score (0-9): loss of confidentiality, integrity, availability, accountability"},
-          "business_impact": {"type": "number", "description": "Business Impact score (0-9): financial damage, reputation damage, non-compliance, privacy violation"},
-          "reasoning": {"type": "string", "description": "Brief explanation of each score (2-3 sentences)"}
-        },
-        "required": ["vulnId", "threat_agent_score", "vulnerability_score", "technical_impact", "business_impact", "reasoning"]
-      }
-    }
-  },
-  "required": ["results"]
-}`
-
-// buildOutputExample returns an example output for the LLM.
-func (g *Generator) buildOutputExample() string {
-	return `{
-  "results": [
-    {
-      "vulnId": "CVE-2024-1234",
-      "threat_agent_score": 8,
-      "vulnerability_score": 7,
-      "technical_impact": 8,
-      "business_impact": 9,
-      "reasoning": "RCE in OpenSSL: ThreatAgent=8 (internet-exposed, attracts skilled attackers), Vulnerability=7 (known exploit exists), TechImpact=8 (full system compromise), BusinessImpact=9 (critical system + compliance risk)"
-    },
-    {
-      "vulnId": "CVE-2024-5678",
-      "threat_agent_score": 3,
-      "vulnerability_score": 4,
-      "technical_impact": 4,
-      "business_impact": 5,
-      "reasoning": "DoS in logging lib: ThreatAgent=3 (internal only), Vulnerability=4 (requires config), TechImpact=4 (availability impact medium), BusinessImpact=5 (medium criticality system)"
-    }
-  ]
-}`
-}
-
-// clampScore ensures the score is within [0, 81].
-func clampScore(v float64) float64 {
-	if v < 0.0 {
-		return 0.0
-	}
-	if v > 81.0 {
-		return 81.0
-	}
-	return v
-}
-
-// clampScore09 ensures a component score is within [0, 9].
-func clampScore09(v float64) float64 {
-	if v < 0.0 {
-		return 0.0
-	}
-	if v > 9.0 {
-		return 9.0
-	}
-	return v
 }
